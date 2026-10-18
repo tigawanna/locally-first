@@ -54,7 +54,7 @@
     "prepublishOnly": "pnpm run build",
     "check-exports": "attw --pack . --profile node16 --ignore-rules cjs-resolves-to-esm",
     "postbuild": "npm run check-exports",
-    "release": "changeset publish --no-git-checks"
+    "release": "changeset publish"
   },
   "dependencies": {
     "uuidv7": "^1.2.1"
