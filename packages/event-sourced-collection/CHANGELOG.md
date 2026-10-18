@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.0.16] - 2026-10-18
+
+### Added
+
+- `sendPrevious` (default `false`). When `true`, push includes each event's local `previous` snapshot. Leave it off unless the server uses that pre-image. Sync, replay, and folding do not read it. See `docs/sync.md`.
+
+### Changed
+
+- Sync and compaction notes moved from `docs/compaction.md` to `docs/sync.md`.
+
 ## [0.0.15] - 2026-10-16
 
 Switch to this if you edit the same rows often, or you want fewer round trips.

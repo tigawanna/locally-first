@@ -1,6 +1,6 @@
 {
   "name": "event-sourced-collection",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "description": "Event-sourced local-first database built on TanStack DB persistence",
   "keywords": [
     "event-sourcing",
@@ -54,7 +54,7 @@
     "prepublishOnly": "pnpm run build",
     "check-exports": "attw --pack . --profile node16 --ignore-rules cjs-resolves-to-esm",
     "postbuild": "npm run check-exports",
-    "release": "changeset publish"
+    "release": "changeset publish:event-sourced-collection"
   },
   "dependencies": {
     "uuidv7": "^1.2.1"
