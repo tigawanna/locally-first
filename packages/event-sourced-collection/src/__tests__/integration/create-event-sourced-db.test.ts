@@ -48,6 +48,7 @@ type CreateDbOptions = {
   backendMismatch?: BackendMismatchPolicy;
   conflictDetection?: boolean;
   compactOnWrite?: boolean;
+  sendPrevious?: boolean;
   lock?: SyncLock;
   hooks?: EventSourcedHooks;
   syncEnabled?: boolean;
@@ -893,6 +894,67 @@ describe("event metadata", () => {
     expect(insertRow?.previous).toBeNull();
     expect(updateRow?.previous).toEqual({ id: "t1", title: "Before", done: false });
     expect(updateRow?.payload).toEqual({ id: "t1", title: "After", done: false });
+  });
+
+  it("keeps previous on the device and leaves it off the push", async () => {
+    const pushed: OutboundEvent[] = [];
+    const db = await createDb({
+      compactOnWrite: false,
+      sync: {
+        push: async (events) => {
+          pushed.push(...events);
+          return {
+            confirmed: events.map((event, index) => ({
+              eventId: event.eventId,
+              globalSeq: index + 1,
+            })),
+          };
+        },
+        pull: noPull,
+      },
+    });
+
+    await db.collections.todos.insert(makeTodo("t1", "Before")).isPersisted.promise;
+    await db.collections.todos.update("t1", (draft) => {
+      draft.title = "After";
+    }).isPersisted.promise;
+    await db.sync();
+
+    const update = outboxRows(db).find((row) => row.type === "update");
+    expect(update?.previous).toEqual({ id: "t1", title: "Before", done: false });
+    expect(pushed.find((event) => event.type === "update")).not.toHaveProperty("previous");
+  });
+
+  it("sends previous when sendPrevious is on", async () => {
+    const pushed: OutboundEvent[] = [];
+    const db = await createDb({
+      compactOnWrite: false,
+      sendPrevious: true,
+      sync: {
+        push: async (events) => {
+          pushed.push(...events);
+          return {
+            confirmed: events.map((event, index) => ({
+              eventId: event.eventId,
+              globalSeq: index + 1,
+            })),
+          };
+        },
+        pull: noPull,
+      },
+    });
+
+    await db.collections.todos.insert(makeTodo("t1", "Before")).isPersisted.promise;
+    await db.collections.todos.update("t1", (draft) => {
+      draft.title = "After";
+    }).isPersisted.promise;
+    await db.sync();
+
+    expect(pushed.find((event) => event.type === "update")?.previous).toEqual({
+      id: "t1",
+      title: "Before",
+      done: false,
+    });
   });
 });
 

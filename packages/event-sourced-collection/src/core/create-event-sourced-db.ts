@@ -129,6 +129,7 @@ export async function createEventSourcedDB<
   const backendMismatch = config.backendMismatch ?? "resetCursor";
   const conflictDetection = config.conflictDetection ?? false;
   const compactOnWrite = config.compactOnWrite ?? true;
+  const sendPrevious = config.sendPrevious ?? false;
   const lockName = `${SYNC_LOCK_PREFIX}:${config.lockName ?? "default"}`;
 
   const retry: ResolvedRetryConfig = {
@@ -341,6 +342,7 @@ export async function createEventSourcedDB<
     retry,
     pullOverlap,
     recordLocalEchoes,
+    sendPrevious,
     backendMismatch,
     conflictDetection,
     lock: config.lock,

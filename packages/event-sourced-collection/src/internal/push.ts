@@ -47,6 +47,8 @@ export type PushArgs = {
   log: EventSourcedLogger;
   /** Held while outbox rows are read or updated. Not held during the request. */
   outboxGate: OutboxWriteGate;
+  /** Include the local `previous` snapshot on the wire. Off by default. */
+  sendPrevious: boolean;
 };
 
 /**
@@ -60,14 +62,14 @@ export function backoffDelay(attemptCount: number, retry: ResolvedRetryConfig): 
   return Math.min(retry.maxDelayMs, raw);
 }
 
-export function toOutboundEvent(entry: OutboxEntry): OutboundEvent {
+export function toOutboundEvent(entry: OutboxEntry, sendPrevious = false): OutboundEvent {
   return {
     eventId: entry.eventId,
     collectionId: entry.collectionId,
     type: entry.type,
     key: entry.key,
     payload: entry.payload,
-    previous: entry.previous ?? null,
+    ...(sendPrevious ? { previous: entry.previous ?? null } : {}),
     txId: entry.txId,
     clientId: entry.clientId,
     // Rows written before these fields existed are still in persisted outboxes.
@@ -150,12 +152,16 @@ type Batch = { groups: TxGroup[]; count: number; bytes: number };
 
 const utf8 = new TextEncoder();
 
-function jsonBytes(entry: OutboxEntry): number {
-  return utf8.encode(JSON.stringify(toOutboundEvent(entry))).length;
+function jsonBytes(entry: OutboxEntry, sendPrevious: boolean): number {
+  return utf8.encode(JSON.stringify(toOutboundEvent(entry, sendPrevious))).length;
 }
 
 /** Events are ordered by localSeq, so one transaction's events are adjacent. */
-function groupByTransaction(events: ReadonlyArray<OutboxEntry>, measure: boolean): TxGroup[] {
+function groupByTransaction(
+  events: ReadonlyArray<OutboxEntry>,
+  measure: boolean,
+  sendPrevious: boolean,
+): TxGroup[] {
   const groups: TxGroup[] = [];
 
   for (let index = 0; index < events.length;) {
@@ -166,7 +172,7 @@ function groupByTransaction(events: ReadonlyArray<OutboxEntry>, measure: boolean
       const entry = events[index]!;
       group.entries.push(entry);
       // +1 for the comma (or the array bracket) separating it from its neighbour.
-      if (measure) group.bytes += jsonBytes(entry) + 1;
+      if (measure) group.bytes += jsonBytes(entry, sendPrevious) + 1;
       index++;
     }
 
@@ -218,6 +224,12 @@ function packBatches(
   return { batches, oversized };
 }
 
+function errorFromUnknown(value: unknown): Error {
+  if (value instanceof Error) return value;
+  if (typeof value === "string") return new Error(value);
+  return new Error("Push transport failed");
+}
+
 function isPayloadTooLarge(err: unknown): boolean {
   return typeof err === "object" && err !== null && "status" in err && err.status === 413;
 }
@@ -241,11 +253,14 @@ async function postGroups(
   push: PushArgs["push"],
   groups: ReadonlyArray<TxGroup>,
   log: EventSourcedLogger,
+  sendPrevious: boolean,
 ): Promise<PostResult> {
   const entries = groups.flatMap((group) => group.entries);
 
   try {
-    const response = normalizePushResponse(await push(entries.map(toOutboundEvent)));
+    const response = normalizePushResponse(
+      await push(entries.map((entry) => toOutboundEvent(entry, sendPrevious))),
+    );
     return {
       confirmed: [...response.confirmed],
       failed: [...(response.failed ?? [])],
@@ -268,13 +283,13 @@ async function postGroups(
       events: entries.length,
     });
 
-    const first = await postGroups(push, groups.slice(0, middle), log);
+    const first = await postGroups(push, groups.slice(0, middle), log, sendPrevious);
     if (first.error !== undefined) {
       const rest = groups.slice(middle).flatMap((group) => group.entries);
       return { ...first, unsent: [...first.unsent, ...rest] };
     }
 
-    const second = await postGroups(push, groups.slice(middle), log);
+    const second = await postGroups(push, groups.slice(middle), log, sendPrevious);
     return {
       confirmed: [...first.confirmed, ...second.confirmed],
       failed: [...first.failed, ...second.failed],
@@ -315,7 +330,7 @@ async function deadLetterTooLarge(
 type MarkedBatch = { bytes: number; groups: TxGroup[] };
 
 export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
-  const { outbox, push, batchSize, maxBytes, now, log, outboxGate } = args;
+  const { outbox, push, batchSize, maxBytes, now, log, outboxGate, sendPrevious } = args;
 
   const plan = await outboxGate.run(async () => {
     const due = await dueOutboxEntries(outbox, now);
@@ -331,7 +346,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
     outboxGate.reserve(reservedIds);
 
     const { batches, oversized } = packBatches(
-      groupByTransaction(due, maxBytes !== null),
+      groupByTransaction(due, maxBytes !== null, sendPrevious),
       batchSize,
       maxBytes,
     );
@@ -391,7 +406,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
 
     for (const batch of plan.marked) {
       const attempted = batch.groups.flatMap((group) => group.entries);
-      const response = await postGroups(push, batch.groups, log);
+      const response = await postGroups(push, batch.groups, log, sendPrevious);
 
       const stopped = await outboxGate.run(async () => {
         log.info("push batch confirmed", {
@@ -439,8 +454,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
           // Transport-level failure: back off what was not acknowledged and stop.
           // Everything confirmed so far stays synced.
           deadLettered += await backoffBatch(args, response.unsent, response.error);
-          const error =
-            response.error instanceof Error ? response.error : new Error(String(response.error));
+          const error = errorFromUnknown(response.error);
           log.warn("push stopped after transport failure", {
             message: error.message,
             pushed,

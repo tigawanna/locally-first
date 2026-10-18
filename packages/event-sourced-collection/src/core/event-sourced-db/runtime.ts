@@ -41,6 +41,7 @@ export type SyncRuntime = {
   retry: ResolvedRetryConfig;
   pullOverlap: number;
   recordLocalEchoes: boolean;
+  sendPrevious: boolean;
   backendMismatch: BackendMismatchPolicy;
   conflictDetection: boolean;
   lock: SyncLock | null | undefined;

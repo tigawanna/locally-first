@@ -23,6 +23,7 @@ export function createSyncCycle(deps: SyncRuntime) {
     retry,
     pullOverlap,
     recordLocalEchoes,
+    sendPrevious,
     backendMismatch,
     lock,
     lockName,
@@ -99,6 +100,7 @@ export function createSyncCycle(deps: SyncRuntime) {
           emit,
           log,
           outboxGate,
+          sendPrevious,
         });
         pushed += outcome.pushed;
         deadLettered += outcome.deadLettered;

@@ -4,9 +4,7 @@ Event-sourced local-first database on top of TanStack DB persistence. Every `ins
 
 Design decisions, sync pipeline, and open issues: [ARCHITECTURE.md](./ARCHITECTURE.md)  
 Config options deep-dive (when to use each knob): [docs/usage.md](./docs/usage.md)  
-How compaction folds edits on the device, and a Hono handler that merges them: [docs/compaction.md](./docs/compaction.md)  
-How local chains fold, and how a Hono server should merge them: [docs/compaction.md](./docs/compaction.md)  
-Compaction on the device and on a Hono server: [docs/compaction.md](./docs/compaction.md)  
+Server contract, schema, and compaction: [docs/sync.md](./docs/sync.md)  
 Release history: [CHANGELOG.md](./CHANGELOG.md)
 
 ## Install
@@ -1211,141 +1209,7 @@ The `load()` callback is yours — you decide which version of `createCollection
 
 ## Server contract
 
-### `POST /api/sync/events`
-
-Request: array of outbound events (`eventId`, `collectionId`, `type`, `key`, `payload`, `previous`, `txId`, `clientId`, `schemaVersion`, `baseVersion`, `timestamp`).
-
-Requirements on the server:
-
-- **Deduplicate by `eventId`.** Events can be pushed more than once (retry after a timeout, a second tab syncing). A unique constraint plus returning the existing `globalSeq` is enough.
-- **Apply each `txId` atomically.** Events sharing a `txId` came from one client transaction and should commit or fail together.
-- **Set `retryable` honestly.** `retryable: true` means the client backs off and tries again; anything else moves the event to the dead-letter queue. Use `true` for overload and transient faults, `false` for validation and authorization failures.
-- **Honour `baseVersion` if you enable conflict detection.** When it is non-null and does not match the `eventId` of your newest event for that row, reject with code `CONFLICT`.
-- **Avoid the `BIGSERIAL` visibility gap** on push (advisory lock) and/or pull (`xmin`). See below and [`examples/postgres-sync-server/`](./examples/postgres-sync-server/).
-
-Copy-paste reference (why each step exists is commented in the file):
-
-- [`examples/postgres-sync-server/handlers.ts`](./examples/postgres-sync-server/handlers.ts)
-- [`examples/postgres-sync-server/schema.sql`](./examples/postgres-sync-server/schema.sql)
-
-Response:
-
-```json
-{
-  "confirmed": [{ "eventId": "...", "globalSeq": 100 }],
-  "failed": [
-    {
-      "eventId": "...",
-      "message": "Validation failed",
-      "code": "VALIDATION_ERROR",
-      "retryable": false
-    }
-  ]
-}
-```
-
-### `GET /api/sync/events?since={globalSeq}`
-
-Response:
-
-```json
-{
-  "events": [
-    {
-      "globalSeq": 102,
-      "eventId": "...",
-      "collectionId": "todos",
-      "type": "insert",
-      "key": "...",
-      "payload": {},
-      "schemaVersion": 1,
-      "timestamp": 0,
-      "cursor": "102"
-    }
-  ],
-  "cursor": "102",
-  "hasMore": false,
-  "backendId": "6f1c…"
-}
-```
-
-`backendId` is optional but strongly recommended. It is a stable identifier for the event store itself. Without it, wiping or swapping the server restarts `global_seq` at 1 while clients keep asking for events after, say, 500 — so they silently never pull again. With it, the client notices the change and re-pulls from zero. See `backendMismatch` below.
-
-Minimal PostgreSQL schema:
-
-```sql
-CREATE TABLE events (
-  global_seq        BIGSERIAL PRIMARY KEY,
-  event_id          TEXT NOT NULL UNIQUE,
-  collection_id     TEXT NOT NULL,
-  type              TEXT NOT NULL CHECK (type IN ('insert', 'update', 'delete')),
-  key               TEXT NOT NULL,
-  payload           JSONB NOT NULL,
-  previous          JSONB,
-  tx_id             TEXT NOT NULL,
-  client_id         TEXT NOT NULL,
-  schema_version    INTEGER NOT NULL DEFAULT 1,
-  client_timestamp  BIGINT NOT NULL
-);
-
-CREATE INDEX idx_events_global_seq ON events (global_seq);
-
--- Backs the conflict check: newest event for a given row.
-CREATE INDEX idx_events_row ON events (collection_id, key, global_seq DESC);
-
--- Identity of this event store; regenerated whenever the database is recreated.
-CREATE TABLE sync_backend (
-  id          INTEGER PRIMARY KEY,
-  backend_id  TEXT NOT NULL
-);
-```
-
-### Important: `BIGSERIAL` can skip events (and UUIDv7 does not fix it)
-
-`BIGSERIAL` allocates a value _before_ the transaction commits. Two concurrent
-inserts can take 50 and 51 and commit in the opposite order. A client that pulls
-in that window sees 51, advances past 50, and **never receives event 50**.
-
-This is about **concurrent transactions on one server**, not about “multiple
-devices.” Many phones → one Postgres is still a single sequence authority and is
-fine. Multi-device traffic just makes the race more likely.
-
-**Do not switch the pull cursor to UUIDv7 hoping to fix this.** Client
-`eventId` is already UUIDv7 (uniqueness / dedup). Server order is a different
-job. Minting a sortable UUID before commit has the **same** allocate-before-commit
-gap; client-minted UUIDs also suffer clock skew across devices.
-
-**Production handlers (annotated):** see
-[`examples/postgres-sync-server/`](./examples/postgres-sync-server/) — advisory
-lock on push, `xmin` ceiling on pull, `eventId` dedup, atomic `txId`,
-`CONFLICT` / `retryable`, and `backendId`.
-
-Minimal pattern on push:
-
-```sql
-BEGIN;
-  -- One writer at a time so pullers don't jump over a seq that hasn't committed yet
-  SELECT pg_advisory_xact_lock(hashtext('events_seq'));
-  INSERT INTO events (...) VALUES (...)
-  ON CONFLICT (event_id) DO NOTHING;  -- retries / second tab: keep the first seq
-COMMIT;
-```
-
-And on pull (useful even if you already lock on write):
-
-```sql
-SELECT *
-FROM events
-WHERE global_seq > $since
-  -- Skip numbers that another transaction may still be holding
-  AND global_seq < pg_snapshot_xmin(pg_current_snapshot())
-ORDER BY global_seq ASC
-LIMIT 500;
-```
-
-If you cannot change the server, set client `pullOverlap` to re-request the last
-N sequence numbers each sync. Replay is idempotent — that narrows the window; it
-does not close it. Prefer the server-side fix.
+Push, pull, the Postgres schema, the `BIGSERIAL` gap, and compaction are one document: [docs/sync.md](./docs/sync.md).
 
 Wire the reference handlers:
 

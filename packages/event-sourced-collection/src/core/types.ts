@@ -111,7 +111,7 @@ export type OutboxEntry = {
   /**
    * True when this event replaces a chain of local mutations for the same row.
    * Servers should merge it with any newer events for that row, not drop them.
-   * See `docs/compaction.md`.
+   * See `docs/sync.md`.
    */
   compaction?: boolean;
   /** When this device squashed the chain. Absent on ordinary events. */
@@ -343,19 +343,24 @@ export type OutboundEvent = {
   type: MutationType;
   key: string | number;
   payload: Record<string, unknown>;
-  previous: Record<string, unknown> | null;
+  /**
+   * Row before this event. Present only when the client was created with
+   * `sendPrevious: true`. The library does not need it to sync or fold.
+   */
+  previous?: Record<string, unknown> | null;
   txId: string;
   clientId: string;
   schemaVersion: number;
   /**
-   * The row version this mutation was authored against. When present, the server
-   * should reject the event (code `CONFLICT`) if the row has since moved on.
+   * The row version this mutation was authored against. Informational only: the
+   * server reports what this event overwrote but never rejects it as stale.
+   * See `docs/sync.md`.
    */
   baseVersion: string | null;
   timestamp: number;
   /**
    * True when this event replaces a chain of local mutations for the same row.
-   * Merge it with any newer events for that row. See `docs/compaction.md`.
+   * The payload is the full row and wins like any other write. See `docs/sync.md`.
    */
   compaction?: boolean;
   /** When the device folded the chain. Absent on ordinary events. */
@@ -780,9 +785,16 @@ export interface EventSourcedSharedOptions {
    * this device still has unsynced events for that row. Those events are
    * replaced by one event carrying the latest row, marked `compaction` with
    * `compactedAt`. Set `false` to keep every edit as its own event and call
-   * `compact()` yourself. See `docs/compaction.md`.
+   * `compact()` yourself. See `docs/sync.md`.
    */
   compactOnWrite?: boolean;
+  /**
+   * When `true`, push includes each event's local `previous` snapshot.
+   * Defaults to `false`: the snapshot stays on the device and is left off
+   * the request. Sync, replay, and folding do not read it. Turn it on only
+   * if your server has a use for the pre-image. See `docs/sync.md`.
+   */
+  sendPrevious?: boolean;
   /**
    * Version stamped on every newly authored outbox event. Defaults to 1.
    * Bump this when you change a collection's row shape, and provide

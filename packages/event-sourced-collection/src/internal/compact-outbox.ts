@@ -31,8 +31,9 @@ export async function unpushedOutboxEventsForKey(
 /**
  * Body of one event that replaces an unpushed insert/update chain.
  * A chain that still contains the insert, and that the server has not seen,
- * stays an insert. Otherwise it stays an update whose `previous` and
- * `baseVersion` come from the oldest event. `payload` is the whole latest
+ * stays an insert. Otherwise it stays an update whose `baseVersion` comes
+ * from the oldest event. `previous` is copied along for local use only;
+ * the fold is correct without it. `payload` is the whole latest
  * row, so a field set by an earlier edit stays even when later edits change
  * something else.
  *
