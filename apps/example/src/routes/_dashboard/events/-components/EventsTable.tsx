@@ -97,6 +97,9 @@ interface EventRowProps {
 
 function EventRow({ event, syncedLabel, pendingLabel, onDelete }: EventRowProps) {
   const [open, setOpen] = useState(false);
+  let pendingStatusLabel = pendingLabel;
+  if (event.syncStatus === "prepared") pendingStatusLabel = "Prepared";
+  if (event.syncStatus === "failed") pendingStatusLabel = "Retry waiting";
 
   return (
     <>
@@ -110,7 +113,11 @@ function EventRow({ event, syncedLabel, pendingLabel, onDelete }: EventRowProps)
         </TableCell>
         <TableCell className="text-muted-foreground">{event.globalSeq ?? "—"}</TableCell>
         <TableCell>
-          <SyncBadge sync={event.sync} syncedLabel={syncedLabel} pendingLabel={pendingLabel} />
+          <SyncBadge
+            sync={event.sync}
+            syncedLabel={syncedLabel}
+            pendingLabel={pendingStatusLabel}
+          />
         </TableCell>
         <TableCell className="text-muted-foreground pr-4">
           {formatEventDate(event.timestamp)}
@@ -119,7 +126,7 @@ function EventRow({ event, syncedLabel, pendingLabel, onDelete }: EventRowProps)
       <EventPayloadDialog
         event={event}
         syncedLabel={syncedLabel}
-        pendingLabel={pendingLabel}
+        pendingLabel={pendingStatusLabel}
         open={open}
         onOpenChange={setOpen}
         onDelete={onDelete}

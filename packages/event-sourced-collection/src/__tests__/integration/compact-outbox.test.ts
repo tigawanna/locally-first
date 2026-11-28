@@ -15,8 +15,8 @@ describe("compactOnWrite", () => {
 
     const events = [...db.collections.outbox.state.values()];
     expect(events).toHaveLength(1);
+    expect(events[0]?.eventId).not.toBe(created.eventId);
     expect(events[0]).toMatchObject({
-      eventId: created.eventId,
       localSeq: created.localSeq,
       txId: created.txId,
       type: "insert",
@@ -220,8 +220,8 @@ describe("compact", () => {
       (a, b) => a.localSeq - b.localSeq,
     );
     expect(events.map((event) => event.key)).toEqual(["t1", "t2"]);
+    expect(events[0]?.eventId).not.toBe(first!.eventId);
     expect(events[0]).toMatchObject({
-      eventId: first!.eventId,
       txId: first!.txId,
       localSeq: first!.localSeq,
       compaction: true,

@@ -7,7 +7,7 @@ import { useState } from "react";
 import ResponsivePagination from "react-responsive-pagination";
 
 export function ListMoviesInfinite() {
-  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage, state } = useLiveInfiniteQuery(
+  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage, _state } = useLiveInfiniteQuery(
     (q) =>
       q.from({ movies: moviesCollection }).orderBy(({ movies }) => movies.vote_average, "desc"),
     {
@@ -24,7 +24,7 @@ export function ListMoviesInfinite() {
 
   async function handleLoadMore() {
     setCurrentPage((prev) => (latestPage ?? prev) + 1);
-    fetchNextPage();
+    void fetchNextPage();
   }
 
   return (

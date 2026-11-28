@@ -5,7 +5,7 @@ import {
 } from "../../internal/collection-queries";
 import { SYNCMETA_KEY } from "../../internal/constants";
 import { toOutboundEvent } from "../../internal/push";
-import { recordRowVersion, replayInbox } from "../../internal/replay";
+import { replayEvent, replayInbox, rowVersionId } from "../../internal/replay";
 import { ensureSyncMeta, readPullCursor, writePullCursor } from "../../internal/sync-meta";
 import { generateEventId } from "../../utils/uuid";
 import { normalizePushResponse } from "../sync";
@@ -22,6 +22,32 @@ import { UnsyncedChangesError } from "./errors";
 import type { SyncRuntime } from "./runtime";
 import { trimKeepLast } from "./trim";
 
+function isSupersededOutboundDeadLetter(
+  entry: DeadLetterEntry,
+  outbox: SyncRuntime["outbox"],
+  rowversions: SyncRuntime["rowversions"],
+  targets: readonly DeadLetterEntry[],
+): boolean {
+  if (entry.direction === "inbound") return false;
+  const localSeq = entry.localSeq ?? -1;
+  const hasNewer = (candidate: {
+    collectionId: string;
+    key: string | number;
+    localSeq: number | null;
+  }) =>
+    candidate.collectionId === entry.collectionId &&
+    candidate.key === entry.key &&
+    (candidate.localSeq ?? -1) > localSeq;
+
+  if ([...outbox.state.values()].some(hasNewer)) return true;
+  if (targets.some((candidate) => candidate.eventId !== entry.eventId && hasNewer(candidate))) {
+    return true;
+  }
+
+  const head = rowversions.get(rowVersionId(entry.collectionId, entry.key));
+  return head !== undefined && head.version !== entry.eventId && head.globalSeq !== null;
+}
+
 /** Dead-letter retry, pruning, and local-replica reset, all serialized on the sync runtime. */
 export function createMaintenance(
   deps: SyncRuntime,
@@ -29,6 +55,7 @@ export function createMaintenance(
 ) {
   const {
     outbox,
+    journal,
     inbox,
     deadletter,
     rowversions,
@@ -60,9 +87,24 @@ export function createMaintenance(
           await deadletter.delete(entry.eventId).isPersisted.promise;
           inboundRequeued++;
           cleared++;
-        } else {
-          outbound.push(entry);
+          continue;
         }
+
+        if (
+          replayContext.localOnlyIds.has(entry.collectionId) ||
+          isSupersededOutboundDeadLetter(entry, outbox, rowversions, targets)
+        ) {
+          await deadletter.delete(entry.eventId).isPersisted.promise;
+          cleared++;
+          log.info("discarded superseded outbound dead letter", {
+            eventId: entry.eventId,
+            collectionId: entry.collectionId,
+            key: entry.key,
+          });
+          continue;
+        }
+
+        outbound.push(entry);
       }
 
       if (inboundRequeued > 0) {
@@ -102,6 +144,7 @@ export function createMaintenance(
               retryable: null,
             },
             sendPrevious,
+            conflictDetection,
           ),
         );
 
@@ -118,14 +161,20 @@ export function createMaintenance(
             await deadletter.delete(entry.eventId).isPersisted.promise;
           }
 
-          if (conflictDetection) {
-            await recordRowVersion(
-              rowversions,
-              entry.collectionId,
-              entry.key,
-              entry.eventId,
-              confirmation.globalSeq,
-            );
+          const head = rowversions.get(rowVersionId(entry.collectionId, entry.key));
+          const hasNewerLocalMutation =
+            head !== undefined && head.version !== entry.eventId && head.globalSeq === null;
+          if (!hasNewerLocalMutation) {
+            const applied = await replayEvent(replayContext, {
+              ...entry,
+              globalSeq: confirmation.globalSeq,
+            });
+            if (applied.status === "failed") {
+              log.warn("retried dead letter could not be re-applied locally", {
+                eventId: entry.eventId,
+                message: applied.error.message,
+              });
+            }
           }
 
           emit("onEventPushed", {
@@ -260,7 +309,7 @@ export function createMaintenance(
           removedRows += rows.length;
         }
 
-        for (const meta of [outbox, inbox, deadletter] as const) {
+        for (const meta of [outbox, inbox, deadletter, journal] as const) {
           for (const eventId of meta.state.keys()) {
             await meta.delete(eventId).isPersisted.promise;
           }

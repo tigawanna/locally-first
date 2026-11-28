@@ -42,7 +42,7 @@ export function buildUnsyncedOutboxEntry(input: {
     localSeq: ids.localSeq ?? allocateLocalSeq(ids.outbox, ids.seq),
     globalSeq: null,
     sync: false,
-    syncStatus: "pending",
+    syncStatus: "prepared",
     attemptCount: 0,
     lastAttemptAt: null,
     nextAttemptAt: null,

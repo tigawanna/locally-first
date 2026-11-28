@@ -45,8 +45,9 @@ This is event sourcing applied to client-side state, scoped to a single user's d
 │  │  collection  │  │  collection  │  │  collection  │                │
 │  └──────────────┘  └──────────────┘  └──────────────┘                │
 │                                                                        │
-│  syncmeta: { pullCursor, backendId, lastSyncAt, lastError }           │
-│  rowversions: last event per row (only when conflictDetection is on)  │
+│  syncmeta: { pullCursor, backendId, clientId, syncEnabled, lastSync* } │
+│  rowversions: event id + applied globalSeq watermark (always on)      │
+│  outboxjournal: hidden prepared-write / fold recovery journal         │
 └──────────────────────────────────────────────────────────────────────┘
       │  push (batched, backoff)      │  pull (since syncmeta.pullCursor)
       ▼                               ▼
@@ -57,7 +58,7 @@ This is event sourcing applied to client-side state, scoped to a single user's d
 │  sync_backend table (backend_id — changes when the store is recreated)│
 │                                                                        │
 │  POST /api/events → assigns global_seq, deduplicates by event_id,     │
-│                     rejects stale writes when base_version is sent    │
+│                     SHOULD reject stale non-null base_version writes  │
 │  GET  /api/events?since=N → events after N sorted ASC, plus backendId │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -68,22 +69,32 @@ This is event sourcing applied to client-side state, scoped to a single user's d
 
 ```
 src/
-├── create-event-sourced-db.ts   # orchestration: wire collections, sync, status, APIs
-├── types.ts                     # public wire + config types
-├── sync.ts                      # transport normalization (handlers / URLs / SyncTransport)
-├── mock-sync-backend.ts         # in-memory server for tests
+├── index.ts                     # core API, defineCollections, HTTP transport, errors
+├── testing.ts / worker.ts        # focused testing and Dedicated Worker subpaths
+├── presets.ts / utils.ts / locks.ts / react-settings.ts
+├── core/
+│   ├── types.ts                 # public wire, config, DB, and result types
+│   ├── sync.ts                  # HTTP transport + handler/URL normalization
+│   ├── auto-sync.ts             # pending/reconnect/foreground/interval scheduling
+│   ├── define-collections.ts    # typed identity helper for collection registries
+│   ├── create-event-sourced-db.ts
+│   ├── create-event-sourced-db-handle.ts
+│   └── event-sourced-db/         # sync cycle, mutation hook, maintenance, meta collections
 ├── internal/
-│   ├── constants.ts             # reserved ids, defaults, CONFLICT code
-│   ├── types.ts                 # replay / meta types shared by internals
-│   ├── hooks.ts                 # fire-and-forget lifecycle emitter
-│   ├── serial-queue.ts          # in-process sync serialization
-│   ├── sync-meta.ts             # syncmeta row: cursor, backendId, lastSync*
-│   ├── push.ts                  # due set, backoff, batching, dead-letter
-│   ├── pull.ts                  # pagination, origin skip, backend identity
-│   └── replay.ts                # upcast, acceptMutations, rowversions
+│   ├── constants.ts             # six reserved ids, defaults, CONFLICT code
+│   ├── push.ts                  # due set, backoff, count/byte batching, dead-letter
+│   ├── pull.ts                  # pagination, watermarks, backend rebuild, page limit
+│   ├── replay.ts                # upcast, acceptMutations, row watermarks
+│   ├── outbox-recovery.ts       # prepared writes + hidden journal reconciliation
+│   ├── outbox-transaction.ts    # atomic outbox inserts/deletes
+│   ├── compact-outbox.ts        # full-row chain folding
+│   ├── sync-meta.ts             # cursor, backend/client identity, durable preference
+│   └── abort.ts                 # signal checks + abort-aware transport promises
+├── react/                       # engine-backed status, manual sync, sync preference
 └── platforms/
-    ├── web-locks.ts             # browser SyncLock (ifAvailable)
+    ├── web-locks.ts             # browser SyncLock
     ├── browser-event-sourced-db.ts
+    ├── node-event-sourced-db.ts
     └── react-native-event-sourced-db.ts
 ```
 
@@ -98,13 +109,14 @@ bundles free of browser APIs.
 
 ### Reserved collections
 
-| Id            | Role                                                          |
-| ------------- | ------------------------------------------------------------- |
-| `outbox`      | Local mutations; push due set                                 |
-| `inbox`       | Pulled events; replay / skip markers                          |
-| `deadletter`  | Terminal push failures and unapplicable pulled events         |
-| `syncmeta`    | Singleton: cursor, backendId, clientId, lastSyncAt, lastError |
-| `rowversions` | Last applied event id per row (conflict detection only)       |
+| Id              | Role                                                                        |
+| --------------- | --------------------------------------------------------------------------- |
+| `outbox`        | Local mutations; prepared/pending/failed/synced push due set                |
+| `inbox`         | Pulled events; replay / skip markers                                        |
+| `deadletter`    | Terminal push failures and unapplicable pulled events                       |
+| `syncmeta`      | Singleton: cursor, backendId, clientId, durable syncEnabled, lastSync*      |
+| `rowversions`   | Always-on per-row event ID and applied `globalSeq` watermark                |
+| `outboxjournal` | Hidden write-ahead journal for prepared writes and compacted-chain recovery |
 
 User collection ids must not collide with these.
 
@@ -113,40 +125,43 @@ User collection ids must not collide with these.
 ## Sync pipeline (one `sync()` call)
 
 ```
-sync() / manualSync()
+sync({ signal? }) / manualSync({ signal? })
   └─ serial queue (this context)
        └─ lock.tryRun (cross-tab, optional)
             └─ onSyncStart
-                 ├─ pushOutbox
-                 │    due = !sync && (not failed OR retryable & nextAttemptAt ≤ now)
-                 │    batch by txId (never split a transaction)
+                 ├─ manualSync: reconcile prepared outbox + outboxjournal
+                 ├─ pushOutbox (when syncEnabled + transport)
+                 │    due = !sync && syncStatus=pending && retry window open
+                 │    batch whole txId groups by count and optional maxPushBytes
                  │    for each batch:
                  │      stamp attemptCount / lastAttemptAt
-                 │      transport.push
-                 │      confirmed → sync=true, onEventPushed
+                 │      transport.push(events, { signal })
+                 │      confirmed → sync=true + replay/advance row watermark
                  │      failed retryable → nextAttemptAt = now + backoff
                  │      failed hard / maxAttempts → deadletter, onDeadLetter
-                 │      transport throw → backoff whole batch, stop with counts kept
+                 │      transport throw/abort → stop with completed progress kept
                  └─ pullInbox
                       since = max(0, syncmeta.pullCursor - pullOverlap)
-                      for each page:
+                      for each page (maxPullPages, default 1000):
                         reconcile backendId
-                          → resetCursor also requeues the synced outbox
-                        skip local origin (outbox.has || clientId match)
-                        insert inbox row → replayEvent → resolve
+                          → resetCursor: authoritative local replica rebuild
+                        local-origin echo + watermark already applied → record/skip
+                        event at/below row watermark → skip
+                        insert inbox row → replayEvent → resolve + advance watermark
                         replay threw → bump inbox attemptCount
                           → under budget: halt, retry next sync
                           → budget spent: inbound deadletter, cursor advances
                         halt leaves cursor unmoved
                       writePullCursor after each successful page
-                 ├─ pushOutbox again, only if a backend reset requeued events
+                 ├─ pushOutbox again if a backend reset requeued events
                  └─ writeSyncOutcome(lastSyncAt, lastError)
             └─ onSyncComplete
 ```
 
-`manualSync()` then additionally drains unresolved inbox rows (same replay
-path). Deferred lock acquisition returns `{ deferred: true }` without firing
-`onSyncStart` — another tab is already doing the work.
+`manualSync()` additionally drains unresolved inbox rows even when sync is disabled.
+Deferred lock acquisition returns `{ deferred: true }` without firing `onSyncStart`.
+`startAutoSync()` wraps `sync({ signal })` with pending/reconnect/foreground
+scheduling, an optional interval, coalescing, and retry delay.
 
 ---
 
@@ -166,15 +181,15 @@ path). Deferred lock acquisition returns `{ deferred: true }` without firing
 | Cursor              | Dedicated `esdb_cursor` row to keep in step               | A single `syncmeta` row, seeded from inbox state on upgrade   |
 | Storage layer       | Hand-rolled SQLite table + indexes                        | Reuses TanStack DB persistence (reactive, multi-tab aware)    |
 
-Three more reserved collections support the sync loop: `deadletter` (events that
-will never be retried, in either direction), `syncmeta` (one row holding the pull
-cursor, the backend identity, and this device's own identity), and `rowversions`
-(per-row version index, only written when `conflictDetection` is enabled).
+Four more reserved collections support the sync loop: `deadletter` (terminal events
+in either direction), `syncmeta` (cursor, backend/client identity, durable sync
+preference), `rowversions` (always-on per-row event/sequence watermarks), and hidden
+`outboxjournal` (prepared-write and compacted-chain recovery).
 
 **Per-row sync semantics:**
 
 - **outbox** — `sync: false` means the mutation has not been pushed yet. `sync: true` means the server accepted it (no errors) and assigned a `globalSeq`.
-- **outbox `syncStatus`** — `pending` means eligible to send, `synced` means confirmed, and `failed` means the server rejected it but marked it retryable; `nextAttemptAt` records when the backoff window opens. A rejection that is _not_ retryable never lingers as `failed` — it moves straight to `deadletter`.
+- **outbox `syncStatus`** — `prepared` means the durable outbox write is waiting for domain-state reconciliation and is never pushed; `pending` means eligible to send; `synced` means confirmed; `failed` means a retryable rejection waiting for its backoff window. A non-retryable rejection moves straight to `deadletter`.
 - **inbox** — `sync: false` means the event was pulled but not yet resolved. `sync: true` means resolved: applied on top of the local data, originated locally and already applied before push, or deliberately skipped. Skipped rows carry `skipped: true` and a `skipReason`, and still allow the cursor to advance.
 - **deadletter** — terminal. Rows carry a `direction` (`outbound` / `inbound`) and a `reason` (`rejected`, `maxAttemptsExceeded`, `conflict`, `replayFailed`, `manual`), and only move via `retryDeadLetter()` or `discardDeadLetter()`. `retryDeadLetter()` returns each event to the queue it came from: the outbox for outbound, the inbox for inbound.
 
@@ -228,7 +243,7 @@ cursor, the backend identity, and this device's own identity), and `rowversions`
 
 The mutation hooks (which append to the outbox) only fire on user-initiated writes. `acceptMutations` applies and persists rows without invoking those handlers, so replaying a pulled event never re-appends it to the outbox. This removes the need for the old global `isSyncing` boolean and its associated race window — there is no longer a guard that could drop a concurrent user mutation.
 
-**Idempotent recovery:** Replay is keyed by the row's primary key, so re-applying the same event is a no-op upsert. On startup, any inbox row still marked `sync: false` (e.g. the process crashed between writing the inbox row and applying it) is simply replayed again. The inbox `sync` flag is the durable record of "applied or not".
+**Idempotent recovery:** The inbox `sync` flag records whether an event is resolved, and `rowversions.globalSeq` records the highest server sequence applied to each row. Events at or below the row watermark are skipped, so replay is order-independent and same-row concurrent edits converge. On startup, unresolved inbox rows are replayed after prepared outbox/journal recovery.
 
 **Tradeoff:** A user mutation made during an in-flight pull is appended to the outbox immediately and will be pushed on the next sync — there is no longer any window where it is silently skipped.
 
@@ -247,13 +262,13 @@ The mutation hooks (which append to the outbox) only fire on user-initiated writ
 
 **Tradeoff:** If the event log and state diverge (bug, partial failure), the state wins locally. The server's event log is the ultimate arbiter — next sync will correct any drift.
 
-**Constraint:** This means you cannot "replay from event 0" to rebuild state client-side. If you need that (time-travel debugging, undo/redo), extend the library to add a `rebuildFromEvents()` method.
+**Constraint:** Normal startup does not replay from event 0. `resetLocalReplica()` and the backend-mismatch policy can explicitly clear materialized state and rebuild from the server, but there is no general time-travel/undo replay API.
 
 ---
 
 ### 6. Platform Dependencies Are Injected (Not Imported)
 
-**Decision:** The library never imports `@tanstack/browser-db-sqlite-persistence` or `@tanstack/react-native-db-sqlite-persistence` directly. Users pass them in via a `load()` callback on the platform helpers, or as explicit parameters to the low-level `createEventSourcedDB` API.
+**Decision:** The library never imports platform SQLite packages directly. Users pass bindings in via `modules` (an object or callback) on the browser, Node, and React Native helpers, or as explicit parameters to the low-level `createEventSourcedDB` API.
 
 **Why:**
 
@@ -261,7 +276,7 @@ The mutation hooks (which append to the outbox) only fire on user-initiated writ
 - No conditional imports or build-time platform detection
 - No React Native metro bundler issues with browser-only code
 - The library has zero bundled platform or framework dependencies
-- Users choose `@tanstack/react-db` vs `@tanstack/db` vs `@tanstack/react-native-db` in their own `load()` — the package never decides
+- Users choose `@tanstack/react-db` vs `@tanstack/db` vs `@tanstack/react-native-db` in their own `modules` — the package never decides
 
 **Recommended setup (browser):**
 
@@ -271,8 +286,8 @@ import { createBrowserEventSourcedDB } from "event-sourced-collection/browser";
 const { ensureDb, db } = createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
   collections: { todos: { getKey: (t) => t.id } },
-  sync: { pushEvents, pullEvents },
-  load: async () => {
+  sync: createHttpTransport({ push: "/api/sync/events", pull: "/api/sync/events" }),
+  modules: async () => {
     const { createCollection } = await import("@tanstack/react-db");
     const platform = await import("@tanstack/browser-db-sqlite-persistence");
     return { ...platform, createCollection };
@@ -280,19 +295,19 @@ const { ensureDb, db } = createBrowserEventSourcedDB({
 });
 ```
 
-`createBrowserEventSourcedDB` / `createReactNativeEventSourcedDB` orchestrate platform setup, call `createEventSourcedDB`, and return `{ ensureDb, db, close }` backed by `createLazySingleton` (deduped init + proxy). The `load` callback keeps dynamic imports in userland so SSR bundles stay clean.
+`createBrowserEventSourcedDB`, `createNodeEventSourcedDB`, and `createReactNativeEventSourcedDB` orchestrate platform setup, call `createEventSourcedDB`, and return `{ ensureDb, db, close }` backed by `createLazySingleton`. The `modules` callback keeps dynamic imports in userland so SSR bundles stay clean. All platform helpers forward shared options including `sendPrevious` and `compactOnWrite`.
 
 **Low-level alternative:** Pass `createCollection`, `persistedCollectionOptions`, and `persistence` directly to `createEventSourcedDB` + `createBrowserPlatform` when you need full control.
 
-**Tradeoff:** Users write a small `load()` function. That is intentional — it is the price of zero coupling.
+**Tradeoff:** Users supply a small `modules` object or callback. That is intentional — it is the price of zero coupling.
 
-**Constraint:** If even `load()` feels verbose, the helpers already collapse ~80 lines of manual singleton/proxy/platform wiring into one call.
+**Constraint:** The helpers already collapse singleton/proxy/platform wiring into one call.
 
 ---
 
 ### 7. Handler-First Sync With HTTP Fallback
 
-**Decision:** Sync accepts typed `pushEvents` and `pullEvents` functions first, plus `pushUrl` and `pullUrl` as HTTP convenience fallbacks. The legacy `SyncTransport` shape is still accepted.
+**Decision:** Sync accepts typed `pushEvents` / `pullEvents` handlers, URL/mixed config, raw `SyncTransport`, and an explicit `createHttpTransport` for reusable REST wiring. Handler functions take precedence over URLs for the same direction.
 
 **Why:**
 
@@ -398,9 +413,10 @@ need a total-order story (or CRDTs), not “UUIDv7 as pull cursor” alone.
 
 **Tradeoff:** Slightly larger event payloads for deletes.
 
-Update and delete events additionally carry `previous`, the row state before the
-mutation. That makes every event invertible, which is the prerequisite for
-rollback, undo, and any future rebase support. Inserts have `previous: null`.
+Update and delete outbox entries additionally store `previous` locally. Push includes
+it only with `sendPrevious: true`; sync, replay, and compaction do not depend on it.
+Inserts store `previous: null`. Pre-images are raw material for userland undo/rebase
+features, not an implemented automatic rollback mechanism.
 
 An update's `payload` is the whole row after the change, not the keys that
 changed. `createMutationHook` stores TanStack's `modified` draft. A draft edit
@@ -448,29 +464,32 @@ event stays unresolved and is retried on every sync.
 
 ---
 
-### 12. Conflicts Are Detected, Not Resolved (Opt-In)
+### 12. Row Watermarks Always Run; Conflict Detection Controls the Wire
 
-**Decision:** With `conflictDetection: true`, each mutation records the version
-of the row it was authored against (`baseVersion`, the `eventId` of the last
-event applied to that row) and sends it with the event. The server rejects the
-push with code `CONFLICT` when the row has moved on. Off by default.
+**Decision:** Every synced collection maintains a `rowversions` entry containing the
+current event ID and highest applied `globalSeq`. Local writes record an event ID
+without a sequence; push confirmation and remote replay advance the watermark.
+Replay skips events at or below it. This makes replay order-independent and fixes
+same-row concurrent-edit convergence.
 
-**Why not always on:** it costs a write to the `rowversions` index on every
-mutation _and_ every replay. Single-device apps get nothing for that.
+`baseVersion` is captured locally for every mutation so recovery can restore the
+previous watermark. `conflictDetection` controls only whether push sends that value
+or sends `null`. When enabled, servers **SHOULD** reject a stale non-null base with
+`code: "CONFLICT"` and `retryable: false`.
 
-**What it does not do:** there is no rebase. A losing event goes to the
-dead-letter queue with `reason: "conflict"` and stops there. Resolution is your
-application's job — show the user both versions, re-apply on top of the new
-state, or discard.
+**Why not always send it:** some servers intentionally implement last-write-wins and
+do not want to reject stale edits. The watermark cost is already paid for convergence;
+the option adds conflict semantics, not another index write.
 
-**Without it,** the semantics are not "last writer wins" but **"stale writer
-wins"**: a pending local write pushed _after_ a conflicting server event was
-pulled lands at a higher `global_seq` and overwrites it, with neither side able
-to detect that it happened. For single-user single-device this never comes up;
-for multi-device it is real, silent data loss on concurrently edited rows.
+**What it does not do:** there is no field merge or automatic rebase. A rejected event
+goes to `deadletter` with `reason: "conflict"`. If it is still the row head, the
+client restores the previous watermark; a newer local mutation is left intact.
+Resolution is the application's job — show both versions, reapply on the current
+row, or discard.
 
-Full parent links plus automatic rebase, as LiveStore does, remains out of
-scope.
+Without conflict detection, both events append and the higher `global_seq` wins.
+With it, the stale event is rejected for userland resolution. In both cases replicas
+converge on the accepted server order.
 
 ---
 
@@ -541,14 +560,12 @@ would otherwise re-send another device's event as if this one had authored it.
 row on first run and reused on every subsequent one, rather than a fresh value
 per process.
 
-**Why:** `isLocalOrigin` decides whether a pulled event is this device's own echo
-by checking `outbox.has(eventId) || event.clientId === clientId`. The `clientId`
-half exists precisely so that origin detection keeps working after the outbox has
-been pruned — but a per-process id makes that half useless the moment the page
-reloads. A client that had pruned its outbox and then rewound its cursor (via
-`pullOverlap`, or via a `resetCursor` backend mismatch) would re-apply its _own_
-history as if it were remote. Replaying an old insert is harmless; replaying an
-old delete silently destroys whatever now lives at that key.
+**Why:** `isLocalOrigin` checks `outbox.has(eventId) || event.clientId === clientId`.
+The `clientId` half keeps echo bookkeeping working after outbox pruning. A per-process
+ID would make that half useless after reload. Local origin no longer decides replay
+by itself: an echo is skipped only when the row watermark proves it is already
+materialized. A newer local echo can replay after a concurrent remote edit, which is
+required for convergence.
 
 **Tradeoff:** the identity is scoped to the database file, so copying a SQLite
 file to a second device gives both the same identity and each will treat the
@@ -559,8 +576,10 @@ databases.
 
 ### 14. Pushes Are Batched, With Progress Persisted Per Batch
 
-**Decision:** The outbox is sent in chunks of `pushBatchSize` (default 100), and
-each batch's confirmations are persisted before the next request goes out.
+**Decision:** The outbox is sent in chunks of `pushBatchSize` (default 20, clamped to
+1–100), optionally bounded by `maxPushBytes`, and each batch's outcome is persisted
+before the next request goes out. Presets provide host-specific starting limits;
+`getPushLimits()` / `setPushLimits()` expose the resolved values.
 
 **Why:** a device offline for a week comes back with thousands of pending
 events. One unbounded POST either times out or exceeds a body limit, and on
@@ -575,41 +594,36 @@ visible to the caller.
 to commit atomically, which is impossible if half its events arrive in a later
 request — and if that later request never succeeds, the server has permanently
 applied a partial transaction. Batching therefore packs whole transaction groups
-and lets a batch exceed `pushBatchSize` rather than split one.
+and lets a batch exceed `pushBatchSize` rather than split one. `maxPushBytes` can
+close a normal batch early; a single event/transaction over the byte cap is
+dead-lettered with `PAYLOAD_TOO_LARGE` rather than sent.
 
 ---
 
 ### 15. Backend Identity Guards Against a Reset Server
 
-**Decision:** The pull response may carry a `backendId`. The client stores the
-first one it sees and compares on every subsequent sync. On mismatch the default
-policy `resetCursor` clears the inbox, re-pulls from zero, _and_ marks every
-retained outbox event pending again so local history is re-uploaded.
+**Decision:** The pull response may carry a `backendId`. The client stores the first
+one and compares on later syncs. On mismatch the default `resetCursor` policy performs
+an authoritative local replica rebuild, not merely a cursor reset.
 
-**Why:** the cursor is just an integer. Wiping or swapping the server restarts
-`global_seq` at 1 while the client keeps asking for events after 500. The server
-truthfully returns nothing, forever, with no error anywhere. Before this, that
-failure mode was undetectable from the client.
+The rebuild removes materialized rows from synced user collections through the
+replay path (so no delete events are authored), clears inbox and row watermarks,
+issues a new client ID so this device's own history can replay, and requeues retained
+outbox events with their old `baseVersion` cleared. `localOnly` collections are kept.
+The new backend identity, client ID, and zero cursor form the commit marker: a crash
+before it can safely repeat the rebuild; a crash after it pulls authoritatively from
+zero.
 
-Re-pulling from zero is safe because replay is an idempotent upsert.
+**Why:** resetting only the cursor leaves rows that existed only in the old backend
+materialized forever. A restored-from-backup server also needs writes made since the
+backup; requeuing retained outbox history uploads them. Push is idempotent by
+`eventId`, so re-uploading to a restored backend is safe.
 
-Requeuing the outbox matters just as much as resetting the cursor. Rows the
-client already flipped to `sync: true` describe data the replacement backend has
-never seen; without the requeue the client keeps them locally, believes they are
-safely synced, and never uploads them again — so a restored-from-backup server
-quietly loses every write made since the backup. Push is idempotent by `eventId`,
-so re-uploading to a _restored_ backend is a no-op rather than a duplicate.
+The mismatch is discovered during pull, after the first push pass. `pushPull` runs a
+second push pass when the rebuild requeues anything, so one `sync()` can recover.
 
-The reset is only discovered during pull, after this sync's push has run, so the
-requeued events would otherwise sit unsent until the next sync. `pushPull` runs a
-second push pass when a reset requeued anything, making one `sync()` enough to
-recover. `baseVersion` is cleared on requeue because it names event ids from the
-old backend's history.
-
-**Tradeoff:** events already removed by `pruneSyncedEvents` cannot be re-uploaded
-— pruning trades recoverability for space, and this is where that bill arrives.
-Servers that do not send `backendId` keep the old behaviour: the check is skipped
-entirely rather than guessed at.
+**Tradeoff:** events already removed by `pruneSyncedEvents` cannot be re-uploaded.
+Servers that omit `backendId` skip the check rather than guessing.
 
 ---
 
@@ -672,14 +686,14 @@ need; the rare cases that genuinely want to transform data already have
 
 ## Status and pruning
 
-`getSyncStatus()` scans the outbox for pending/failed counts and reads
-`syncmeta`. It is O(n) in outbox size and runs on every outbox / deadletter /
-syncmeta change when subscribers exist — fine for modest backlogs, worth
-caching if you keep tens of thousands of pending rows.
+`getSyncStatus()` reads incrementally maintained pending/failed outbox counts plus
+`syncmeta` and dead-letter size. Outbox subscriptions update the counts as rows
+change; subscribers are notified on outbox, dead-letter, and syncmeta changes.
 
-`pruneSyncedEvents` only deletes `sync: true` rows. It writes the cursor first
-so pruning cannot rewind pull position. It does **not** prune `rowversions` or
-`deadletter` (see open issues).
+`pruneSyncedEvents` only deletes `sync: true` outbox/inbox rows. It writes the cursor
+first so pruning cannot rewind pull position. It does **not** prune `rowversions` or
+`deadletter`. `rowversions` is always maintained, so its growth is independent of
+`conflictDetection`.
 
 ---
 
@@ -699,29 +713,16 @@ so pruning cannot rewind pull position. It does **not** prune `rowversions` or
 ## Cons
 
 - Requires a server (not P2P)
-- No real-time push (polling or explicit sync)
-
-<!-- TODO: resolve the rebase stuff -->
-
-- No rollback or rebase — conflicts are detected and parked, never merged (decision #12)
-- Conflict detection is opt-in and costs an index write per mutation and per replay
-- Dead-lettered events are lost unless your UI surfaces them, in both directions (decisions #13, #13b)
-- Two devices editing the same row between syncs do not converge (see Open issues)
+- No real-time subscribe; `startAutoSync()` provides pending/reconnect/foreground sync and optional polling
+- No field merge or automatic rebase — stale writes are either accepted as last write wins or parked as conflicts
+- `rowversions` is always written for convergence and currently has no prune path
+- Dead-lettered events need application UI in both directions (decisions #13, #13b)
 - Leader election is per sync call, not a long-lived leader owning all writes (decision #17)
 - Log pruning is manual — call `pruneSyncedEvents()` yourself on a schedule
-
-<!-- TODO: resolve this -->
-
-- Offline transport failures still consume retry budget (see Open issues)
-
-<!-- TODO: resolve this whe should be able to replay from 0 -->
-
-- Cannot replay from event 0 to rebuild state (state is materialized separately)
-- Update events store full modified object (not a minimal diff)
-
-<!-- TODO: resolve this and implment the custom functionality -->
-
-- Materialization is a plain upsert, so there are no custom materializers or derived read models
+- Network/transport outages back off without consuming retry attempts; `startAutoSync({ isOnline })` can avoid deliberate offline calls
+- Normal startup does not replay from event 0; explicit local/backend reset paths rebuild from the server
+- Update events store full modified objects, not minimal diffs
+- Materialization is a plain upsert, with no custom materializers or derived read models
 
 ---
 
@@ -752,33 +753,26 @@ so pruning cannot rewind pull position. It does **not** prune `rowversions` or
 
 TanStack DB 0.6 shipped several features that directly improve this library's capabilities. Here's how each one fits.
 
-### `createEffect` — Reactive Sync Trigger
+### `startAutoSync()` — Built-in Reactive Scheduling
 
-**What it is:** A database-trigger-like API that fires `onEnter` / `onUpdate` / `onExit` callbacks when rows enter/leave a live query result. Runs incrementally on deltas, not full result sets.
-
-**How it helps us:**
-
-| Without createEffect                      | With createEffect                                          |
-| ----------------------------------------- | ---------------------------------------------------------- |
-| User must call `db.sync()` manually       | Auto-syncs when pending events exist                       |
-| Polling interval for connectivity         | Reactive — fires the instant an event is logged            |
-| No way to react to server-applied changes | `onEnter` fires when a new server event materializes a row |
-
-**Integration pattern:**
+The engine now subscribes to pending outbox changes directly, debounces them, and
+runs `sync({ signal })`. It also schedules an initial run, responds to reconnect and
+foreground events, respects the durable `syncEnabled` preference, and retries failed
+runs after a delay.
 
 ```typescript
-createEffect({
-  query: (q) => q.from({ e: db.collections.outbox }).where(({ e }) => eq(e.sync, false)),
-  skipInitial: false,
-  onEnter: async (_event, ctx) => {
-    await syncWithRetry({ signal: ctx.signal });
-  },
+const autoSync = db.startAutoSync({
+  intervalMs: 30_000, // optional periodic fallback
+  debounceMs: 250,
+  isOnline: () => navigator.onLine,
 });
+
+await autoSync.syncNow();
+autoSync.stop();
 ```
 
-This replaces `setInterval(() => db.sync(), 30000)` with a reactive approach that fires immediately when data is dirty.
-
-**Trade-off:** Adds a dependency on `createEffect` from `@tanstack/db`. Currently optional — users who prefer manual sync can ignore it.
+This replaces application-level `createEffect` wiring and settings-gated polling
+hooks for the common case. Manual `sync()` / `manualSync()` remain available.
 
 ---
 
@@ -795,14 +789,10 @@ This replaces `setInterval(() => db.sync(), 30000)` with a reactive approach tha
 
 **How it helps us:**
 
-Our library's `sync()` function is a simple push+pull. In production, you need:
-
-- Only one tab performing sync (leader election)
-- Automatic retry when push fails (network blip)
-- Backoff so you don't DDoS your own server
-- Connectivity awareness (don't try to sync when offline)
-
-`@tanstack/offline-transactions` provides all of this.
+The library already provides per-call leader election, retry/backoff, durable
+outbox state, and `startAutoSync()` connectivity/pending scheduling.
+`@tanstack/offline-transactions` can still be useful when an app wants its broader
+mutation-executor orchestration or transaction API.
 
 **Integration pattern:**
 
@@ -818,7 +808,7 @@ const offlineSync = createOfflineTransaction({
 });
 ```
 
-**Trade-off:** Optional dependency. Our library works without it (manual sync), but production apps should use it.
+**Trade-off:** Optional dependency. Most apps can use built-in `startAutoSync()` without adding another executor.
 
 ---
 
@@ -918,120 +908,65 @@ We build 300 lines. We get 17,000+ lines of battle-tested infrastructure for fre
 
 ---
 
+## Resolved reliability gaps
+
+These are no longer open issues:
+
+- **Same-row convergence:** always-on `rowversions.globalSeq` watermarks make replay
+  order-independent; local echoes replay when they are newer than the watermark.
+- **Outbox/state crash window:** prepared outbox rows plus hidden `outboxjournal`
+  recovery reconcile interrupted writes and compacted-chain replacements.
+- **Byte-size batching:** `maxPushBytes`, presets, HTTP 413 halving, and runtime push
+  limit APIs complement transaction-aware event-count batching.
+- **Cancellation:** `sync()` / `manualSync()` accept `{ signal }`; the HTTP transport
+  forwards it to fetch.
+- **Unbounded pull pages:** `maxPullPages` defaults to 1000 and reports exported
+  `PullPageLimitError`.
+- **Background scheduling:** `startAutoSync()` owns pending/reconnect/foreground sync,
+  optional polling, coalescing, retry delay, and the durable sync preference.
+- **Platform option forwarding:** browser, Node, and React Native helpers use
+  `modules` and forward `sendPrevious` / `compactOnWrite` with the shared options.
+
 ## Open issues (ordered by production risk)
 
-These are known gaps, not forgotten TODOs. They are listed so contributors do
-not "fix" them without the surrounding context.
+### 1. `rowversions` growth
 
-### 0. Concurrent edits to one row do not converge
+Watermarks are now always on, so there is one index row per touched synced key,
+including deletes. `pruneSyncedEvents` does not prune them.
 
-Two devices that edit the same row between syncs end up disagreeing, and neither
-notices. Say `a` and `b` both edit row `t1`; `a`'s event lands at `globalSeq` 2
-and `b`'s at 3, so the server's answer is unambiguously `b`. `a` pulls both,
-skips its own event 2, applies 3, and is correct. `b` pulls both, applies `a`'s
-event 2, then reaches its _own_ event 3 and skips it as local origin — so `b`
-finishes holding `a`'s value while everyone else holds `b`'s.
+**Direction:** define safe watermark retention that cannot let an old event overwrite
+newer row state. This needs more than a simple age cutoff.
 
-The origin skip is not incidental: it is what stops a client re-applying its own
-pruned history (decision #13c). Dropping it would trade this bug for a worse one.
+### 2. Per-call leader only
 
-**Direction:** replace the origin check with a per-row applied-sequence
-watermark. Record the highest `globalSeq` applied to each `(collectionId, key)`,
-updating it both on replay and on push confirmation, and apply an event only when
-its `globalSeq` exceeds it. That makes replay order-independent and idempotent,
-fixes this case, and subsumes the origin check. The cost is a watermark write per
-mutation and per replay — which is what `rowversions` already does under
-`conflictDetection`, currently opt-in precisely because of that cost. Turning it
-on unconditionally is the decision this needs.
-
-**Meanwhile:** `conflictDetection: true` turns the silent divergence into a
-visible `CONFLICT` dead-letter, which is the safer failure. Partitioning writes by
-owner avoids it entirely. Pinned by the "does not yet converge when two devices
-edit the same row concurrently" test.
-
-### 1. Connectivity vs retry budget
-
-Sync runs whether or not the device is online. Offline transport failures still
-increment `attemptCount` and schedule backoff. A long offline window can exhaust
-`maxAttempts` and dead-letter events the server never saw.
-
-**Direction:** only charge the retry budget when a server response was received
-(or gate push on an injectable `isOnline` / `navigator.onLine`).
-
-### 2. Outbox durability vs state durability
-
-`persistedCollectionOptions` wraps our mutation hook: it awaits the hook (the
-outbox append) and _then_ calls `persistAndConfirmCollectionMutations` to write
-collection state. So the previously documented hazard — state persisting with no
-event — does not occur: if the outbox append rejects, state is never written and
-TanStack rolls the optimistic mutation back. That direction is pinned by the
-"rolls the row back when the outbox append fails" test.
-
-The remaining exposure is the mirror image. The outbox append has already
-committed by the time the state write runs, so a state write that fails leaves an
-event with no local row. The mutation rejects and the optimistic value is rolled
-back, but the event survives, gets pushed, and materialises on every _other_
-device. The authoring client then skips it on pull as its own echo and never
-materialises it — the one device that originated the row is the only one without
-it.
-
-The two writes want to be one transaction. LiveStore co-commits eventlog and
-state; the hook model cannot, since the two collections are persisted
-independently. Closing it properly means either a shared transaction across the
-outbox and the target collection, or reconciling the outbox against collection
-state at startup.
-
-### 3. `rowversions` growth
-
-With `conflictDetection: true`, one index row per touched key forever, including
-deletes. `pruneSyncedEvents` ignores it.
-
-### 4. Byte-size batching
-
-`pushBatchSize` counts events, not bytes. Large payloads (or one huge
-transaction) can still blow body limits. LiveStore-style ~900KB caps would
-complement tx-aware batching.
-
-### 5. Per-call leader only
-
-`localSeq` allocation has a TOCTOU window across tabs; `eventId` (uuidv7) breaks
-ties so order stays deterministic. Cross-tab write leadership is still TanStack's
-job, not ours.
-
-### 6. No `AbortSignal`
-
-A sync cannot be cancelled. bfcache / background tabs can hold the Web Lock
-until the browser times it out.
-
-### 7. Unbounded pull pages
-
-Non-advancing cursors stop the loop; a server that always advances with
-`hasMore: true` does not. A `maxPullPages` safety valve is missing.
-
-### 8. Status scan cost
-
-Full outbox scan on every mutation when a sync-status subscriber is attached.
+`localSeq` allocation has a TOCTOU window across tabs; UUIDv7 `eventId` breaks ties
+so order stays deterministic. Cross-tab write leadership remains TanStack's job.
 
 ### Scope limits (not bugs)
 
-No rebase, no realtime subscribe, manual pruning only, plain upsert
-materialization, full-object updates (not diffs), no cold-start rebuild from
-event 0.
+No field merge or automatic rebase, no realtime subscribe, manual log pruning,
+plain upsert materialization, full-object updates (not diffs), and no general
+cold-start replay from event 0. Explicit local/backend reset paths can rebuild from
+the server. Delta/patch update payloads were evaluated and intentionally deferred;
+updates remain full rows.
 
 ### Example server notes
 
-The demo API does per-event conflict/dedup queries (fine for demos) and has no
-auth or user scoping — do not treat it as a production sync backend.
-
----
+The demo API does per-event conflict/dedup queries and intentionally leaves auth,
+tenant scoping, retention, audit/history policy, and conflict-resolution UI to the
+application. Do not treat it as a production sync backend.
 
 ## Testing notes
 
-- Prefer `createMockSyncBackend()` over hand-rolled transports: it assigns
-  `globalSeq`, dedupes by `eventId`, paginates, and can inject outages /
-  rejections / backend resets.
-- Assert `pushBatchSizes` when testing batching; assert deadletter reasons for
-  conflict vs rejection vs max attempts.
+- Prefer `createMockSyncBackend()` from `event-sourced-collection/testing` over
+  hand-rolled transports: it assigns `globalSeq`, dedupes by `eventId`, paginates,
+  and can inject outages / rejections / backend resets.
+- Assert `pushBatchSizes` and request bytes when testing batching; assert deadletter
+  reasons for conflict vs rejection vs max attempts.
+- Cover same-row convergence in both push orders, prepared-write recovery, aborted
+  sync, durable sync preference, and authoritative backend rebuilds.
+- Use `createWorkerSyncTransport` from `event-sourced-collection/worker` when testing
+  Dedicated Worker RPC behavior.
 - Hook tests should prove a throwing hook does **not** fail insert/sync.
 - Repo vitest via `vite-plus` may lack native bindings in some environments;
   a plain vitest config with `unstubGlobals: true` is enough for this package's

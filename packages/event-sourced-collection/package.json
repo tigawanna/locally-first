@@ -27,6 +27,7 @@
     "LICENSE",
     "README.md",
     "ARCHITECTURE.md",
+    "CODE_REVIEW.md",
     "CHANGELOG.md"
   ],
   "type": "module",
@@ -35,9 +36,15 @@
   "exports": {
     ".": "./dist/index.mjs",
     "./browser": "./dist/browser.mjs",
+    "./locks": "./dist/locks.mjs",
     "./node": "./dist/node.mjs",
+    "./presets": "./dist/presets.mjs",
     "./react": "./dist/react.mjs",
     "./react-native": "./dist/react-native.mjs",
+    "./react/settings": "./dist/react/settings.mjs",
+    "./testing": "./dist/testing.mjs",
+    "./utils": "./dist/utils.mjs",
+    "./worker": "./dist/worker.mjs",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -50,6 +57,7 @@
     "test": "vp test run",
     "test:unit": "vp test run src/__tests__/unit",
     "test:integration": "vp test run src/__tests__/integration",
+    "test:e2e": "vp test run src/__tests__/integration/compaction-e2e.test.ts",
     "check-types": "tsgo --noEmit",
     "prepublishOnly": "pnpm run build",
     "check-exports": "attw --pack . --profile node16 --ignore-rules cjs-resolves-to-esm",

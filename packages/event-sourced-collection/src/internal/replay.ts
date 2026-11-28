@@ -1,6 +1,13 @@
 import type { Collection } from "@tanstack/db";
 
-import type { DeadLetterEntry, InboxEntry, RowVersionEntry, UpcastableEvent } from "../core/types";
+import type {
+  DeadLetterEntry,
+  InboxEntry,
+  RowVersionEntry,
+  SyncOptions,
+  UpcastableEvent,
+} from "../core/types";
+import { throwIfAborted } from "./abort";
 import { pendingInboxEntries } from "./collection-queries";
 import { DEFAULT_EVENT_SCHEMA_VERSION, RESERVED_IDS } from "./constants";
 import type { ReplayableEvent, ReplayContext, ReplayOutcome } from "./types";
@@ -44,26 +51,38 @@ export function readRowVersion(
 }
 
 /**
- * After a CONFLICT dead-letter, undo the optimistic `recordRowVersion` that
- * stamped the rejected event id as head. Restores `baseVersion`, or deletes
- * the index row when the mutation was authored against an unknown row.
+ * Restores a predecessor only when `expectedVersion` is still the row head.
+ * A newer local mutation may have been authored while the rejected event was in
+ * flight; unconditional rollback would clobber that newer head.
  */
-export async function restoreRowVersionAfterConflict(
+export async function restoreRowVersionIfHead(
   rowversions: Collection<RowVersionEntry, string>,
   collectionId: string,
   key: string | number,
+  expectedVersion: string,
   baseVersion: string | null,
 ): Promise<void> {
   const id = rowVersionId(collectionId, key);
+  if (rowversions.get(id)?.version !== expectedVersion) return;
 
   if (baseVersion === null) {
-    if (rowversions.has(id)) {
-      await rowversions.delete(id).isPersisted.promise;
-    }
+    await rowversions.delete(id).isPersisted.promise;
     return;
   }
 
   await recordRowVersion(rowversions, collectionId, key, baseVersion, null);
+}
+
+/** True once a server-ordered event has been applied to this row. */
+export function isEventAlreadyApplied(
+  rowversions: Collection<RowVersionEntry, string>,
+  collectionId: string,
+  key: string | number,
+  globalSeq: number | null | undefined,
+): boolean {
+  if (globalSeq === null || globalSeq === undefined) return false;
+  const applied = rowversions.get(rowVersionId(collectionId, key))?.globalSeq;
+  return applied !== null && applied !== undefined && applied >= globalSeq;
 }
 
 export async function replayEvent(
@@ -111,6 +130,17 @@ export async function replayEvent(
     });
   }
 
+  if (isEventAlreadyApplied(context.rowversions, collectionId, event.key, event.globalSeq)) {
+    const reason = `event ${event.globalSeq} is older than the row watermark`;
+    log.debug("replay skipped: stale event", {
+      eventId,
+      collectionId,
+      key: event.key,
+      globalSeq: event.globalSeq,
+    });
+    return { status: "skipped", reason };
+  }
+
   const { type, key, payload } = migrated.event;
 
   log.debug("replay applying mutation", { eventId, collectionId, type, key });
@@ -143,15 +173,7 @@ export async function replayEvent(
     return { status: "failed", error };
   }
 
-  if (context.conflictDetection) {
-    await recordRowVersion(
-      context.rowversions,
-      collectionId,
-      key,
-      eventId,
-      event.globalSeq ?? null,
-    );
-  }
+  await recordRowVersion(context.rowversions, collectionId, key, eventId, event.globalSeq ?? null);
 
   log.info("replay mutation accepted", { eventId, collectionId, type, key });
   context.emit("onEventApplied", { eventId, collectionId, type, key });
@@ -359,9 +381,11 @@ export async function resolveInboxEntry(
 export async function replayInbox(
   inbox: Collection<InboxEntry, string>,
   context: ReplayContext,
+  options: SyncOptions = {},
 ): Promise<ReplaySummary> {
   const { log } = context;
 
+  throwIfAborted(options.signal);
   const pending = await pendingInboxEntries(inbox);
 
   log.info("pending inbox replay started", { pendingCount: pending.length });
@@ -371,6 +395,7 @@ export async function replayInbox(
   let deadLettered = 0;
 
   for (const entry of pending) {
+    throwIfAborted(options.signal);
     const outcome = await replayEvent(context, entry);
 
     if (outcome.status === "halted") break;

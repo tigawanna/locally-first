@@ -142,9 +142,8 @@ describe("cross-device convergence", () => {
       return seed % bound;
     };
 
-    // Each row is written only by the device that created it. Concurrent edits
-    // to one row are excluded deliberately — see the "concurrent edits to the
-    // same row" test below for why that case does not converge yet.
+    // Each row is written only by the device that created it. The dedicated
+    // same-row test below covers concurrent edits to one key.
     let nextId = 0;
 
     for (let round = 0; round < 60; round++) {
@@ -187,18 +186,8 @@ describe("cross-device convergence", () => {
     }
   });
 
-  /**
-   * Known limitation, pinned so a future change to the ordering rules is a
-   * visible decision rather than an accident.
-   *
-   * A device skips replaying its own events, because recognising them is what
-   * stops it from re-applying its own pruned history. The cost is that when two
-   * devices edit one row concurrently, the later author never re-applies its own
-   * winning event on top of the earlier one it pulls, so the two disagree.
-   * Resolving it needs a per-row applied-sequence watermark rather than an
-   * origin check.
-   */
-  it("does not yet converge when two devices edit the same row concurrently", async () => {
+  /** Per-row watermarks let the later author re-apply its own winning event. */
+  it("converges when two devices edit the same row concurrently", async () => {
     const backend = createMockSyncBackend();
     const a = await createDb(backend, { clientId: "a" });
     const b = await createDb(backend, { clientId: "b" });
@@ -222,8 +211,8 @@ describe("cross-device convergence", () => {
     // `b` authored the later event, so server order makes "from-b" the winner.
     expect(backend.events.at(-1)?.payload).toMatchObject({ title: "from-b" });
     expect(a.collections.todos.get("t1")).toMatchObject({ title: "from-b" });
-    // ...but `b` skipped its own event and kept the earlier one it pulled.
-    expect(b.collections.todos.get("t1")).toMatchObject({ title: "from-a" });
+    // The later author re-applies its own event after pulling the earlier one.
+    expect(b.collections.todos.get("t1")).toMatchObject({ title: "from-b" });
   });
 });
 
@@ -465,13 +454,11 @@ describe("local mutation durability", () => {
     const db = await openTodoDb({ clientId: "a" });
 
     const outbox = db.collections.outbox as unknown as {
-      insert: (entry: unknown) => { isPersisted: { promise: Promise<void> } };
+      utils: { acceptMutations: (transaction: unknown) => Promise<void> };
     };
-    const originalInsert = outbox.insert.bind(outbox);
-    outbox.insert = () => {
-      const promise = Promise.reject(new Error("disk full"));
-      promise.catch(() => undefined);
-      return { isPersisted: { promise } };
+    const originalAccept = outbox.utils.acceptMutations.bind(outbox.utils);
+    outbox.utils.acceptMutations = async () => {
+      throw new Error("disk full");
     };
 
     await expect(db.collections.todos.insert(makeTodo("t1")).isPersisted.promise).rejects.toThrow(
@@ -480,7 +467,7 @@ describe("local mutation durability", () => {
 
     expect(db.collections.todos.get("t1")).toBeUndefined();
 
-    outbox.insert = originalInsert;
+    outbox.utils.acceptMutations = originalAccept;
     await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
     expect(db.collections.todos.get("t1")).toBeDefined();
     expect(db.collections.outbox.state.size).toBe(1);

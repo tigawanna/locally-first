@@ -6,7 +6,7 @@ import { moviesCollection } from "./collection";
 import { MoviesTable } from "./MoviesTable";
 
 export function ListMoviesInfinite() {
-  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage, state } = useLiveInfiniteQuery(
+  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage, _state } = useLiveInfiniteQuery(
     (q) => q.from({ movies: moviesCollection }).orderBy(({ movies }) => movies.rating, "desc"),
     {
       initialPageParam: 0,
@@ -22,7 +22,7 @@ export function ListMoviesInfinite() {
 
   async function handleLoadMore() {
     setCurrentPage((prev) => (latestPage ?? prev) + 1);
-    fetchNextPage();
+    void fetchNextPage();
   }
 
   return (

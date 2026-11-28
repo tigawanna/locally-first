@@ -1,5 +1,3 @@
-import { getPaginatedFakeMoviesFn } from "@/fake-data/fake-moviees";
-import { useQuery } from "@tanstack/react-query";
 import { eq, isUndefined, not, useLiveQuery } from "@tanstack/react-db";
 import {
   queryDrivenMoviesCollection,

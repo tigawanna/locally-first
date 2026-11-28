@@ -65,6 +65,7 @@ export async function dueOutboxEntries(
       .where(({ event }) =>
         and(
           eq(event.sync, false),
+          not(eq(event.syncStatus, "prepared")),
           or(not(eq(event.syncStatus, "failed")), eq(event.retryable, true)),
           or(
             isNull(event.nextAttemptAt),

@@ -3,18 +3,19 @@
  * Not imported by the package build; copy into your app's collections.ts.
  */
 import { createBrowserEventSourcedDB } from "event-sourced-collection/browser";
-import type { CollectionDef } from "event-sourced-collection";
-
-import { createWorkerSyncTransport } from "./create-worker-sync-transport";
+import { defineCollections, type EventSourcedDB } from "event-sourced-collection";
+import { createWorkerSyncTransport } from "event-sourced-collection/worker";
 
 type Todo = {
   id: string;
   title: string;
 };
 
-type AppCollectionDefs = {
-  todos: CollectionDef<Todo, string>;
-};
+const appCollections = defineCollections({
+  todos: { getKey: (todo: Todo) => todo.id },
+});
+
+type AppDb = EventSourcedDB<typeof appCollections>;
 
 const syncWorker = new Worker(new URL("./sync.worker.ts", import.meta.url), {
   type: "module",
@@ -29,11 +30,9 @@ const sync = createWorkerSyncTransport({
   }),
 });
 
-const { ensureDb, db } = createBrowserEventSourcedDB<AppCollectionDefs>({
+const { ensureDb, db } = createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
-  collections: {
-    todos: { getKey: (todo: Todo) => todo.id },
-  },
+  collections: appCollections,
   sync,
   modules: async () => {
     const { createCollection } = await import("@tanstack/db");
@@ -53,5 +52,10 @@ const { ensureDb, db } = createBrowserEventSourcedDB<AppCollectionDefs>({
     };
   },
 });
+
+export async function startAutoSync() {
+  const database: AppDb = await ensureDb();
+  return database.startAutoSync({ isOnline: () => navigator.onLine });
+}
 
 export { db, ensureDb };

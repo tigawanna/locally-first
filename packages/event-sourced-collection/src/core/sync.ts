@@ -6,13 +6,14 @@ import type {
   PushEventsFn,
   PushResponse,
   SyncHandlersConfig,
+  SyncOptions,
   SyncTransport,
   SyncUrlConfig,
 } from "./types";
 
 export type NormalizedSyncTransport = {
   push?: PushEventsFn;
-  pull?: (since: number) => Promise<PullResponse>;
+  pull?: (since: number, context?: SyncOptions) => Promise<PullResponse>;
 };
 
 type HeaderConfig = SyncHandlersConfig["headers"];
@@ -109,7 +110,10 @@ function isConfirmationArray(
 }
 
 function createHttpPushEvents(url: string, headers: HeaderConfig): PushEventsFn {
-  return async (events: ReadonlyArray<OutboundEvent>): Promise<PushResponse> => {
+  return async (
+    events: ReadonlyArray<OutboundEvent>,
+    context?: SyncOptions,
+  ): Promise<PushResponse> => {
     if (events.length === 0) return { confirmed: [] };
 
     const resolvedHeaders = await resolveHeaders(headers);
@@ -118,6 +122,7 @@ function createHttpPushEvents(url: string, headers: HeaderConfig): PushEventsFn 
       method: "POST",
       headers: { "Content-Type": "application/json", ...resolvedHeaders },
       body: JSON.stringify(events),
+      signal: context?.signal,
     });
 
     if (!response.ok) {
@@ -128,20 +133,23 @@ function createHttpPushEvents(url: string, headers: HeaderConfig): PushEventsFn 
   };
 }
 
-function createPullFromHandler(pullEvents: PullEventsFn): (since: number) => Promise<PullResponse> {
-  return (since: number) => pullEvents({ since });
+function createPullFromHandler(
+  pullEvents: PullEventsFn,
+): (since: number, context?: SyncOptions) => Promise<PullResponse> {
+  return (since: number, context?: SyncOptions) => pullEvents({ since }, context);
 }
 
 function createHttpPullEvents(
   url: string,
   headers: HeaderConfig,
-): (since: number) => Promise<PullResponse> {
-  return async (since: number): Promise<PullResponse> => {
+): (since: number, context?: SyncOptions) => Promise<PullResponse> {
+  return async (since: number, context?: SyncOptions): Promise<PullResponse> => {
     const resolvedHeaders = await resolveHeaders(headers);
     const pullUrl = appendSince(url, since);
 
     const response = await fetch(pullUrl, {
       headers: { Accept: "application/json", ...resolvedHeaders },
+      signal: context?.signal,
     });
 
     if (!response.ok) {

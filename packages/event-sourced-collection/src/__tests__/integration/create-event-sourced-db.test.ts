@@ -143,12 +143,12 @@ describe("syncEnabled", () => {
 
     expect(db.getSyncEnabled()).toBe(true);
 
-    db.setSyncEnabled(false);
+    await db.setSyncEnabled(false);
     await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
     await db.sync();
     expect(pushCalls).toBe(0);
 
-    db.setSyncEnabled(true);
+    await db.setSyncEnabled(true);
     await db.sync();
     expect(pushCalls).toBe(1);
   });
@@ -165,7 +165,6 @@ describe("collection indexes", () => {
             {
               select: (todo: { done: boolean }) => todo.done,
               name: "by-done",
-              indexType: BasicIndex,
             },
           ],
         },
@@ -192,7 +191,7 @@ describe("mutation logging", () => {
       type: "insert",
       key: "t1",
       sync: false,
-      syncStatus: "pending",
+      syncStatus: "prepared",
       localSeq: 0,
     });
     expect(rows[0]?.payload).toEqual({ id: "t1", title: "Buy milk", done: false });
@@ -797,7 +796,7 @@ describe("pull resilience", () => {
     expect(sinceCalls).toEqual([0, 5]);
   });
 
-  it("treats events from this client as local origin even when the outbox is empty", async () => {
+  it("replays this client's pruned history when no row watermark exists", async () => {
     const db = await createDb({
       clientId: "device-a",
       sync: {
@@ -815,8 +814,8 @@ describe("pull resilience", () => {
 
     const result = await db.sync();
 
-    expect(result.pulled).toBe(0);
-    expect(db.collections.todos.get("t1")).toBeUndefined();
+    expect(result.pulled).toBe(1);
+    expect(db.collections.todos.get("t1")).toBeDefined();
     expect(inboxRows(db).find((row) => row.eventId === "pruned-event")?.sync).toBe(true);
   });
 
@@ -840,7 +839,7 @@ describe("pull resilience", () => {
     const result = await db.sync();
 
     expect(result.pulled).toBe(0);
-    expect(db.collections.todos.get("t1")).toBeUndefined();
+    expect(db.collections.todos.get("t1")).toBeDefined();
     expect(inboxRows(db).find((row) => row.eventId === "echo-event")).toBeUndefined();
     expect(db.getSyncStatus().pullCursor).toBe(1);
   });
@@ -1358,15 +1357,33 @@ describe("conflict detection", () => {
     expect(updateRow?.baseVersion).toBe(insertId);
   });
 
-  it("leaves baseVersion null when disabled", async () => {
-    const db = await createDb();
+  it("captures a local base version but leaves it off the wire when disabled", async () => {
+    const pushed: OutboundEvent[] = [];
+    const db = await createDb({
+      compactOnWrite: false,
+      sync: {
+        push: async (events) => {
+          pushed.push(...events);
+          return {
+            confirmed: events.map((event, index) => ({
+              eventId: event.eventId,
+              globalSeq: index + 1,
+            })),
+          };
+        },
+        pull: noPull,
+      },
+    });
 
     await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    const insertId = outboxRows(db)[0]!.eventId;
     await db.collections.todos.update("t1", (draft) => {
       draft.done = true;
     }).isPersisted.promise;
 
-    expect(outboxRows(db).every((row) => row.baseVersion === null)).toBe(true);
+    expect(outboxRows(db).find((row) => row.type === "update")?.baseVersion).toBe(insertId);
+    await db.sync();
+    expect(pushed.find((event) => event.type === "update")?.baseVersion).toBeNull();
   });
 
   it("bases a local edit on the last remote event once one has been applied", async () => {

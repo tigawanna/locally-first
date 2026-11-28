@@ -8,293 +8,289 @@
 // You should NOT make any changes in this file as it will be overwritten.
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
-import { Route as rootRouteImport } from './routes/__root'
-import { Route as DashboardLayoutRouteImport } from './routes/_dashboard/layout'
-import { Route as DashboardIndexRouteImport } from './routes/_dashboard/index'
-import { Route as ApiLogsIndexRouteImport } from './routes/api/logs/index'
-import { Route as DashboardWatchlistIndexRouteImport } from './routes/_dashboard/watchlist/index'
-import { Route as DashboardSettingsIndexRouteImport } from './routes/_dashboard/settings/index'
-import { Route as DashboardMoviesIndexRouteImport } from './routes/_dashboard/movies/index'
-import { Route as DashboardLogsIndexRouteImport } from './routes/_dashboard/logs/index'
-import { Route as DashboardDefaultIndexRouteImport } from './routes/_dashboard/default/index'
-import { Route as DashboardCustomPaginationIndexRouteImport } from './routes/_dashboard/custom-pagination/index'
-import { Route as ApiSyncEventsRouteImport } from './routes/api/sync/events'
-import { Route as DashboardMoviesWithQueryRouteImport } from './routes/_dashboard/movies/with-query'
-import { Route as DashboardDefaultInfiniteRouteImport } from './routes/_dashboard/default/infinite'
-import { Route as DashboardMoviesMovieIndexRouteImport } from './routes/_dashboard/movies/$movie/index'
+import { Route as rootRouteImport } from "./routes/__root";
+import { Route as DashboardLayoutRouteImport } from "./routes/_dashboard/layout";
+import { Route as DashboardIndexRouteImport } from "./routes/_dashboard/index";
+import { Route as ApiLogsIndexRouteImport } from "./routes/api/logs/index";
+import { Route as DashboardWatchlistIndexRouteImport } from "./routes/_dashboard/watchlist/index";
+import { Route as DashboardSettingsIndexRouteImport } from "./routes/_dashboard/settings/index";
+import { Route as DashboardMoviesIndexRouteImport } from "./routes/_dashboard/movies/index";
+import { Route as DashboardLogsIndexRouteImport } from "./routes/_dashboard/logs/index";
+import { Route as DashboardDefaultIndexRouteImport } from "./routes/_dashboard/default/index";
+import { Route as DashboardCustomPaginationIndexRouteImport } from "./routes/_dashboard/custom-pagination/index";
+import { Route as ApiSyncEventsRouteImport } from "./routes/api/sync/events";
+import { Route as DashboardMoviesWithQueryRouteImport } from "./routes/_dashboard/movies/with-query";
+import { Route as DashboardDefaultInfiniteRouteImport } from "./routes/_dashboard/default/infinite";
+import { Route as DashboardMoviesMovieIndexRouteImport } from "./routes/_dashboard/movies/$movie/index";
 
 const DashboardLayoutRoute = DashboardLayoutRouteImport.update({
-  id: '/_dashboard',
+  id: "/_dashboard",
   getParentRoute: () => rootRouteImport,
-} as any)
+} as any);
 const DashboardIndexRoute = DashboardIndexRouteImport.update({
-  id: '/',
-  path: '/',
+  id: "/",
+  path: "/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
+} as any);
 const ApiLogsIndexRoute = ApiLogsIndexRouteImport.update({
-  id: '/api/logs/',
-  path: '/api/logs/',
+  id: "/api/logs/",
+  path: "/api/logs/",
   getParentRoute: () => rootRouteImport,
-} as any)
+} as any);
 const DashboardWatchlistIndexRoute = DashboardWatchlistIndexRouteImport.update({
-  id: '/watchlist/',
-  path: '/watchlist/',
+  id: "/watchlist/",
+  path: "/watchlist/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
+} as any);
 const DashboardSettingsIndexRoute = DashboardSettingsIndexRouteImport.update({
-  id: '/settings/',
-  path: '/settings/',
+  id: "/settings/",
+  path: "/settings/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
+} as any);
 const DashboardMoviesIndexRoute = DashboardMoviesIndexRouteImport.update({
-  id: '/movies/',
-  path: '/movies/',
+  id: "/movies/",
+  path: "/movies/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
+} as any);
 const DashboardLogsIndexRoute = DashboardLogsIndexRouteImport.update({
-  id: '/logs/',
-  path: '/logs/',
+  id: "/logs/",
+  path: "/logs/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
+} as any);
 const DashboardDefaultIndexRoute = DashboardDefaultIndexRouteImport.update({
-  id: '/default/',
-  path: '/default/',
+  id: "/default/",
+  path: "/default/",
   getParentRoute: () => DashboardLayoutRoute,
-} as any)
-const DashboardCustomPaginationIndexRoute =
-  DashboardCustomPaginationIndexRouteImport.update({
-    id: '/custom-pagination/',
-    path: '/custom-pagination/',
-    getParentRoute: () => DashboardLayoutRoute,
-  } as any)
+} as any);
+const DashboardCustomPaginationIndexRoute = DashboardCustomPaginationIndexRouteImport.update({
+  id: "/custom-pagination/",
+  path: "/custom-pagination/",
+  getParentRoute: () => DashboardLayoutRoute,
+} as any);
 const ApiSyncEventsRoute = ApiSyncEventsRouteImport.update({
-  id: '/api/sync/events',
-  path: '/api/sync/events',
+  id: "/api/sync/events",
+  path: "/api/sync/events",
   getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardMoviesWithQueryRoute =
-  DashboardMoviesWithQueryRouteImport.update({
-    id: '/movies/with-query',
-    path: '/movies/with-query',
-    getParentRoute: () => DashboardLayoutRoute,
-  } as any)
-const DashboardDefaultInfiniteRoute =
-  DashboardDefaultInfiniteRouteImport.update({
-    id: '/default/infinite',
-    path: '/default/infinite',
-    getParentRoute: () => DashboardLayoutRoute,
-  } as any)
-const DashboardMoviesMovieIndexRoute =
-  DashboardMoviesMovieIndexRouteImport.update({
-    id: '/movies/$movie/',
-    path: '/movies/$movie/',
-    getParentRoute: () => DashboardLayoutRoute,
-  } as any)
+} as any);
+const DashboardMoviesWithQueryRoute = DashboardMoviesWithQueryRouteImport.update({
+  id: "/movies/with-query",
+  path: "/movies/with-query",
+  getParentRoute: () => DashboardLayoutRoute,
+} as any);
+const DashboardDefaultInfiniteRoute = DashboardDefaultInfiniteRouteImport.update({
+  id: "/default/infinite",
+  path: "/default/infinite",
+  getParentRoute: () => DashboardLayoutRoute,
+} as any);
+const DashboardMoviesMovieIndexRoute = DashboardMoviesMovieIndexRouteImport.update({
+  id: "/movies/$movie/",
+  path: "/movies/$movie/",
+  getParentRoute: () => DashboardLayoutRoute,
+} as any);
 
 export interface FileRoutesByFullPath {
-  '/': typeof DashboardIndexRoute
-  '/default/infinite': typeof DashboardDefaultInfiniteRoute
-  '/movies/with-query': typeof DashboardMoviesWithQueryRoute
-  '/api/sync/events': typeof ApiSyncEventsRoute
-  '/custom-pagination/': typeof DashboardCustomPaginationIndexRoute
-  '/default/': typeof DashboardDefaultIndexRoute
-  '/logs/': typeof DashboardLogsIndexRoute
-  '/movies/': typeof DashboardMoviesIndexRoute
-  '/settings/': typeof DashboardSettingsIndexRoute
-  '/watchlist/': typeof DashboardWatchlistIndexRoute
-  '/api/logs/': typeof ApiLogsIndexRoute
-  '/movies/$movie/': typeof DashboardMoviesMovieIndexRoute
+  "/": typeof DashboardIndexRoute;
+  "/default/infinite": typeof DashboardDefaultInfiniteRoute;
+  "/movies/with-query": typeof DashboardMoviesWithQueryRoute;
+  "/api/sync/events": typeof ApiSyncEventsRoute;
+  "/custom-pagination/": typeof DashboardCustomPaginationIndexRoute;
+  "/default/": typeof DashboardDefaultIndexRoute;
+  "/logs/": typeof DashboardLogsIndexRoute;
+  "/movies/": typeof DashboardMoviesIndexRoute;
+  "/settings/": typeof DashboardSettingsIndexRoute;
+  "/watchlist/": typeof DashboardWatchlistIndexRoute;
+  "/api/logs/": typeof ApiLogsIndexRoute;
+  "/movies/$movie/": typeof DashboardMoviesMovieIndexRoute;
 }
 export interface FileRoutesByTo {
-  '/': typeof DashboardIndexRoute
-  '/default/infinite': typeof DashboardDefaultInfiniteRoute
-  '/movies/with-query': typeof DashboardMoviesWithQueryRoute
-  '/api/sync/events': typeof ApiSyncEventsRoute
-  '/custom-pagination': typeof DashboardCustomPaginationIndexRoute
-  '/default': typeof DashboardDefaultIndexRoute
-  '/logs': typeof DashboardLogsIndexRoute
-  '/movies': typeof DashboardMoviesIndexRoute
-  '/settings': typeof DashboardSettingsIndexRoute
-  '/watchlist': typeof DashboardWatchlistIndexRoute
-  '/api/logs': typeof ApiLogsIndexRoute
-  '/movies/$movie': typeof DashboardMoviesMovieIndexRoute
+  "/": typeof DashboardIndexRoute;
+  "/default/infinite": typeof DashboardDefaultInfiniteRoute;
+  "/movies/with-query": typeof DashboardMoviesWithQueryRoute;
+  "/api/sync/events": typeof ApiSyncEventsRoute;
+  "/custom-pagination": typeof DashboardCustomPaginationIndexRoute;
+  "/default": typeof DashboardDefaultIndexRoute;
+  "/logs": typeof DashboardLogsIndexRoute;
+  "/movies": typeof DashboardMoviesIndexRoute;
+  "/settings": typeof DashboardSettingsIndexRoute;
+  "/watchlist": typeof DashboardWatchlistIndexRoute;
+  "/api/logs": typeof ApiLogsIndexRoute;
+  "/movies/$movie": typeof DashboardMoviesMovieIndexRoute;
 }
 export interface FileRoutesById {
-  __root__: typeof rootRouteImport
-  '/_dashboard': typeof DashboardLayoutRouteWithChildren
-  '/_dashboard/': typeof DashboardIndexRoute
-  '/_dashboard/default/infinite': typeof DashboardDefaultInfiniteRoute
-  '/_dashboard/movies/with-query': typeof DashboardMoviesWithQueryRoute
-  '/api/sync/events': typeof ApiSyncEventsRoute
-  '/_dashboard/custom-pagination/': typeof DashboardCustomPaginationIndexRoute
-  '/_dashboard/default/': typeof DashboardDefaultIndexRoute
-  '/_dashboard/logs/': typeof DashboardLogsIndexRoute
-  '/_dashboard/movies/': typeof DashboardMoviesIndexRoute
-  '/_dashboard/settings/': typeof DashboardSettingsIndexRoute
-  '/_dashboard/watchlist/': typeof DashboardWatchlistIndexRoute
-  '/api/logs/': typeof ApiLogsIndexRoute
-  '/_dashboard/movies/$movie/': typeof DashboardMoviesMovieIndexRoute
+  __root__: typeof rootRouteImport;
+  "/_dashboard": typeof DashboardLayoutRouteWithChildren;
+  "/_dashboard/": typeof DashboardIndexRoute;
+  "/_dashboard/default/infinite": typeof DashboardDefaultInfiniteRoute;
+  "/_dashboard/movies/with-query": typeof DashboardMoviesWithQueryRoute;
+  "/api/sync/events": typeof ApiSyncEventsRoute;
+  "/_dashboard/custom-pagination/": typeof DashboardCustomPaginationIndexRoute;
+  "/_dashboard/default/": typeof DashboardDefaultIndexRoute;
+  "/_dashboard/logs/": typeof DashboardLogsIndexRoute;
+  "/_dashboard/movies/": typeof DashboardMoviesIndexRoute;
+  "/_dashboard/settings/": typeof DashboardSettingsIndexRoute;
+  "/_dashboard/watchlist/": typeof DashboardWatchlistIndexRoute;
+  "/api/logs/": typeof ApiLogsIndexRoute;
+  "/_dashboard/movies/$movie/": typeof DashboardMoviesMovieIndexRoute;
 }
 export interface FileRouteTypes {
-  fileRoutesByFullPath: FileRoutesByFullPath
+  fileRoutesByFullPath: FileRoutesByFullPath;
   fullPaths:
-    | '/'
-    | '/default/infinite'
-    | '/movies/with-query'
-    | '/api/sync/events'
-    | '/custom-pagination/'
-    | '/default/'
-    | '/logs/'
-    | '/movies/'
-    | '/settings/'
-    | '/watchlist/'
-    | '/api/logs/'
-    | '/movies/$movie/'
-  fileRoutesByTo: FileRoutesByTo
+    | "/"
+    | "/default/infinite"
+    | "/movies/with-query"
+    | "/api/sync/events"
+    | "/custom-pagination/"
+    | "/default/"
+    | "/logs/"
+    | "/movies/"
+    | "/settings/"
+    | "/watchlist/"
+    | "/api/logs/"
+    | "/movies/$movie/";
+  fileRoutesByTo: FileRoutesByTo;
   to:
-    | '/'
-    | '/default/infinite'
-    | '/movies/with-query'
-    | '/api/sync/events'
-    | '/custom-pagination'
-    | '/default'
-    | '/logs'
-    | '/movies'
-    | '/settings'
-    | '/watchlist'
-    | '/api/logs'
-    | '/movies/$movie'
+    | "/"
+    | "/default/infinite"
+    | "/movies/with-query"
+    | "/api/sync/events"
+    | "/custom-pagination"
+    | "/default"
+    | "/logs"
+    | "/movies"
+    | "/settings"
+    | "/watchlist"
+    | "/api/logs"
+    | "/movies/$movie";
   id:
-    | '__root__'
-    | '/_dashboard'
-    | '/_dashboard/'
-    | '/_dashboard/default/infinite'
-    | '/_dashboard/movies/with-query'
-    | '/api/sync/events'
-    | '/_dashboard/custom-pagination/'
-    | '/_dashboard/default/'
-    | '/_dashboard/logs/'
-    | '/_dashboard/movies/'
-    | '/_dashboard/settings/'
-    | '/_dashboard/watchlist/'
-    | '/api/logs/'
-    | '/_dashboard/movies/$movie/'
-  fileRoutesById: FileRoutesById
+    | "__root__"
+    | "/_dashboard"
+    | "/_dashboard/"
+    | "/_dashboard/default/infinite"
+    | "/_dashboard/movies/with-query"
+    | "/api/sync/events"
+    | "/_dashboard/custom-pagination/"
+    | "/_dashboard/default/"
+    | "/_dashboard/logs/"
+    | "/_dashboard/movies/"
+    | "/_dashboard/settings/"
+    | "/_dashboard/watchlist/"
+    | "/api/logs/"
+    | "/_dashboard/movies/$movie/";
+  fileRoutesById: FileRoutesById;
 }
 export interface RootRouteChildren {
-  DashboardLayoutRoute: typeof DashboardLayoutRouteWithChildren
-  ApiSyncEventsRoute: typeof ApiSyncEventsRoute
-  ApiLogsIndexRoute: typeof ApiLogsIndexRoute
+  DashboardLayoutRoute: typeof DashboardLayoutRouteWithChildren;
+  ApiSyncEventsRoute: typeof ApiSyncEventsRoute;
+  ApiLogsIndexRoute: typeof ApiLogsIndexRoute;
 }
 
-declare module '@tanstack/react-router' {
+declare module "@tanstack/react-router" {
   interface FileRoutesByPath {
-    '/_dashboard': {
-      id: '/_dashboard'
-      path: ''
-      fullPath: '/'
-      preLoaderRoute: typeof DashboardLayoutRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/_dashboard/': {
-      id: '/_dashboard/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof DashboardIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/api/logs/': {
-      id: '/api/logs/'
-      path: '/api/logs'
-      fullPath: '/api/logs/'
-      preLoaderRoute: typeof ApiLogsIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/_dashboard/watchlist/': {
-      id: '/_dashboard/watchlist/'
-      path: '/watchlist'
-      fullPath: '/watchlist/'
-      preLoaderRoute: typeof DashboardWatchlistIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/settings/': {
-      id: '/_dashboard/settings/'
-      path: '/settings'
-      fullPath: '/settings/'
-      preLoaderRoute: typeof DashboardSettingsIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/movies/': {
-      id: '/_dashboard/movies/'
-      path: '/movies'
-      fullPath: '/movies/'
-      preLoaderRoute: typeof DashboardMoviesIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/logs/': {
-      id: '/_dashboard/logs/'
-      path: '/logs'
-      fullPath: '/logs/'
-      preLoaderRoute: typeof DashboardLogsIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/default/': {
-      id: '/_dashboard/default/'
-      path: '/default'
-      fullPath: '/default/'
-      preLoaderRoute: typeof DashboardDefaultIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/custom-pagination/': {
-      id: '/_dashboard/custom-pagination/'
-      path: '/custom-pagination'
-      fullPath: '/custom-pagination/'
-      preLoaderRoute: typeof DashboardCustomPaginationIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/api/sync/events': {
-      id: '/api/sync/events'
-      path: '/api/sync/events'
-      fullPath: '/api/sync/events'
-      preLoaderRoute: typeof ApiSyncEventsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/_dashboard/movies/with-query': {
-      id: '/_dashboard/movies/with-query'
-      path: '/movies/with-query'
-      fullPath: '/movies/with-query'
-      preLoaderRoute: typeof DashboardMoviesWithQueryRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/default/infinite': {
-      id: '/_dashboard/default/infinite'
-      path: '/default/infinite'
-      fullPath: '/default/infinite'
-      preLoaderRoute: typeof DashboardDefaultInfiniteRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
-    '/_dashboard/movies/$movie/': {
-      id: '/_dashboard/movies/$movie/'
-      path: '/movies/$movie'
-      fullPath: '/movies/$movie/'
-      preLoaderRoute: typeof DashboardMoviesMovieIndexRouteImport
-      parentRoute: typeof DashboardLayoutRoute
-    }
+    "/_dashboard": {
+      id: "/_dashboard";
+      path: "";
+      fullPath: "/";
+      preLoaderRoute: typeof DashboardLayoutRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/_dashboard/": {
+      id: "/_dashboard/";
+      path: "/";
+      fullPath: "/";
+      preLoaderRoute: typeof DashboardIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/api/logs/": {
+      id: "/api/logs/";
+      path: "/api/logs";
+      fullPath: "/api/logs/";
+      preLoaderRoute: typeof ApiLogsIndexRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/_dashboard/watchlist/": {
+      id: "/_dashboard/watchlist/";
+      path: "/watchlist";
+      fullPath: "/watchlist/";
+      preLoaderRoute: typeof DashboardWatchlistIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/settings/": {
+      id: "/_dashboard/settings/";
+      path: "/settings";
+      fullPath: "/settings/";
+      preLoaderRoute: typeof DashboardSettingsIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/movies/": {
+      id: "/_dashboard/movies/";
+      path: "/movies";
+      fullPath: "/movies/";
+      preLoaderRoute: typeof DashboardMoviesIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/logs/": {
+      id: "/_dashboard/logs/";
+      path: "/logs";
+      fullPath: "/logs/";
+      preLoaderRoute: typeof DashboardLogsIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/default/": {
+      id: "/_dashboard/default/";
+      path: "/default";
+      fullPath: "/default/";
+      preLoaderRoute: typeof DashboardDefaultIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/custom-pagination/": {
+      id: "/_dashboard/custom-pagination/";
+      path: "/custom-pagination";
+      fullPath: "/custom-pagination/";
+      preLoaderRoute: typeof DashboardCustomPaginationIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/api/sync/events": {
+      id: "/api/sync/events";
+      path: "/api/sync/events";
+      fullPath: "/api/sync/events";
+      preLoaderRoute: typeof ApiSyncEventsRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/_dashboard/movies/with-query": {
+      id: "/_dashboard/movies/with-query";
+      path: "/movies/with-query";
+      fullPath: "/movies/with-query";
+      preLoaderRoute: typeof DashboardMoviesWithQueryRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/default/infinite": {
+      id: "/_dashboard/default/infinite";
+      path: "/default/infinite";
+      fullPath: "/default/infinite";
+      preLoaderRoute: typeof DashboardDefaultInfiniteRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
+    "/_dashboard/movies/$movie/": {
+      id: "/_dashboard/movies/$movie/";
+      path: "/movies/$movie";
+      fullPath: "/movies/$movie/";
+      preLoaderRoute: typeof DashboardMoviesMovieIndexRouteImport;
+      parentRoute: typeof DashboardLayoutRoute;
+    };
   }
 }
 
 interface DashboardLayoutRouteChildren {
-  DashboardIndexRoute: typeof DashboardIndexRoute
-  DashboardDefaultInfiniteRoute: typeof DashboardDefaultInfiniteRoute
-  DashboardMoviesWithQueryRoute: typeof DashboardMoviesWithQueryRoute
-  DashboardCustomPaginationIndexRoute: typeof DashboardCustomPaginationIndexRoute
-  DashboardDefaultIndexRoute: typeof DashboardDefaultIndexRoute
-  DashboardLogsIndexRoute: typeof DashboardLogsIndexRoute
-  DashboardMoviesIndexRoute: typeof DashboardMoviesIndexRoute
-  DashboardSettingsIndexRoute: typeof DashboardSettingsIndexRoute
-  DashboardWatchlistIndexRoute: typeof DashboardWatchlistIndexRoute
-  DashboardMoviesMovieIndexRoute: typeof DashboardMoviesMovieIndexRoute
+  DashboardIndexRoute: typeof DashboardIndexRoute;
+  DashboardDefaultInfiniteRoute: typeof DashboardDefaultInfiniteRoute;
+  DashboardMoviesWithQueryRoute: typeof DashboardMoviesWithQueryRoute;
+  DashboardCustomPaginationIndexRoute: typeof DashboardCustomPaginationIndexRoute;
+  DashboardDefaultIndexRoute: typeof DashboardDefaultIndexRoute;
+  DashboardLogsIndexRoute: typeof DashboardLogsIndexRoute;
+  DashboardMoviesIndexRoute: typeof DashboardMoviesIndexRoute;
+  DashboardSettingsIndexRoute: typeof DashboardSettingsIndexRoute;
+  DashboardWatchlistIndexRoute: typeof DashboardWatchlistIndexRoute;
+  DashboardMoviesMovieIndexRoute: typeof DashboardMoviesMovieIndexRoute;
 }
 
 const DashboardLayoutRouteChildren: DashboardLayoutRouteChildren = {
@@ -308,26 +304,26 @@ const DashboardLayoutRouteChildren: DashboardLayoutRouteChildren = {
   DashboardSettingsIndexRoute: DashboardSettingsIndexRoute,
   DashboardWatchlistIndexRoute: DashboardWatchlistIndexRoute,
   DashboardMoviesMovieIndexRoute: DashboardMoviesMovieIndexRoute,
-}
+};
 
 const DashboardLayoutRouteWithChildren = DashboardLayoutRoute._addFileChildren(
   DashboardLayoutRouteChildren,
-)
+);
 
 const rootRouteChildren: RootRouteChildren = {
   DashboardLayoutRoute: DashboardLayoutRouteWithChildren,
   ApiSyncEventsRoute: ApiSyncEventsRoute,
   ApiLogsIndexRoute: ApiLogsIndexRoute,
-}
+};
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
-  ._addFileTypes<FileRouteTypes>()
+  ._addFileTypes<FileRouteTypes>();
 
-import type { getRouter } from './router.tsx'
-import type { createStart } from '@tanstack/react-start'
-declare module '@tanstack/react-start' {
+import type { getRouter } from "./router.tsx";
+import type { createStart } from "@tanstack/react-start";
+declare module "@tanstack/react-start" {
   interface Register {
-    ssr: true
-    router: Awaited<ReturnType<typeof getRouter>>
+    ssr: true;
+    router: Awaited<ReturnType<typeof getRouter>>;
   }
 }

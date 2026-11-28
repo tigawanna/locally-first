@@ -8,6 +8,7 @@ const EMPTY: SyncMetaEntry = {
   backendId: null,
   clientId: null,
   pullCursor: 0,
+  syncEnabled: null,
   lastSyncAt: null,
   lastError: null,
 };
@@ -116,6 +117,29 @@ export async function writeBackendId(
 ): Promise<void> {
   await patch(syncmeta, (draft) => {
     draft.backendId = backendId;
+  });
+}
+
+/** Commits backend identity and cursor as one durable state transition. */
+export async function writeBackendReset(
+  syncmeta: Collection<SyncMetaEntry, string>,
+  backendId: string,
+  clientId: string,
+): Promise<void> {
+  await patch(syncmeta, (draft) => {
+    draft.backendId = backendId;
+    draft.clientId = clientId;
+    draft.pullCursor = 0;
+    draft.lastError = null;
+  });
+}
+
+export async function writeSyncEnabled(
+  syncmeta: Collection<SyncMetaEntry, string>,
+  enabled: boolean,
+): Promise<void> {
+  await patch(syncmeta, (draft) => {
+    draft.syncEnabled = enabled;
   });
 }
 

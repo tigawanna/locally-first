@@ -8,6 +8,7 @@ export type SyncEventView = {
   payload: Record<string, unknown>;
   timestamp: number;
   sync: boolean;
+  syncStatus?: OutboxEntry["syncStatus"];
   globalSeq: number | null;
 };
 
@@ -20,6 +21,7 @@ export function toEventView(entry: OutboxEntry | InboxEntry): SyncEventView {
     payload: entry.payload,
     timestamp: entry.timestamp,
     sync: entry.sync,
+    syncStatus: "syncStatus" in entry ? entry.syncStatus : undefined,
     globalSeq: entry.globalSeq ?? null,
   };
 }

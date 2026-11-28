@@ -2,6 +2,7 @@ import type { Collection } from "@tanstack/db";
 
 import type { EmitHook } from "../../internal/hooks";
 import type { OutboxWriteGate } from "../../internal/outbox-gate";
+import type { OutboxJournalEntry } from "../../internal/outbox-recovery";
 import type {
   AcceptMutationsCollection,
   ReplayContext,
@@ -24,6 +25,7 @@ import type { NormalizedSyncTransport } from "../sync";
 
 export type SyncRuntime = {
   outbox: Collection<OutboxEntry, string>;
+  journal: Collection<OutboxJournalEntry, string>;
   inbox: Collection<InboxEntry, string>;
   deadletter: Collection<DeadLetterEntry, string>;
   syncmeta: Collection<SyncMetaEntry, string>;
@@ -40,6 +42,7 @@ export type SyncRuntime = {
   log: EventSourcedLogger;
   retry: ResolvedRetryConfig;
   pullOverlap: number;
+  maxPullPages: number;
   recordLocalEchoes: boolean;
   sendPrevious: boolean;
   backendMismatch: BackendMismatchPolicy;
@@ -55,4 +58,5 @@ export type SyncRuntime = {
   setSyncing: (value: boolean) => void;
   notifyStatus: () => void;
   statusListeners: Set<(status: SyncStatus) => void>;
+  getOutboxCounts: () => { pending: number; failed: number };
 };

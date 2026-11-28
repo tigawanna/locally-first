@@ -2,37 +2,35 @@
  * Event-sourced local database for this app.
  *
  * Import `db` in components for reads/writes after startup.
- * Call `ensureDb()` once at app mount (see dashboard layout) before touching collections.
+ * Call `ensureDb()` once at app mount before touching collections.
  *
  * Also exported:
- * - Row types (`User`, `Todo`, `AppSettings`) and `AppDb` for typing
+ * - Row types (`User`, `Todo`, `AppSettings`), `appCollections`, and `AppDb`
  *
  * Related files:
- * - `app-settings.ts` — seeds settings row, persists `syncEnabled`, calls `db.setSyncEnabled()`
- * - `sync-events.ts` — wrappers around `db.sync()` / `db.manualSync()`
- * - `hooks/common/use-event-sourced-sync.ts` — background sync polling
+ * - `app-settings.ts` — seeds domain settings after collection hydration
+ * - `sync-events.ts` — optional wrappers around `db.sync()` / `db.manualSync()`
+ * - `EventSourcedSyncRunner.tsx` — starts engine-owned automatic sync
  *
  * Built-in collections (always present, do not register these names):
  * - `db.collections.outbox` — local mutations waiting to upload
  * - `db.collections.inbox` — server events pulled to this device
  * - `db.collections.deadletter` — permanently rejected / exhausted retries
- * - `db.collections.syncmeta` — pull cursor + backend identity
- * - `db.collections.rowversions` — per-row versions when conflictDetection is on
+ * - `db.collections.syncmeta` — pull cursor, backend/client identity, sync preference
+ * - `db.collections.rowversions` — per-row event/sequence watermarks (always on)
+ *
+ * `outboxjournal` is a sixth, hidden reserved collection for prepared-write recovery.
  */
 
-import { BasicIndex } from "@tanstack/db";
 import { createBrowserEventSourcedDB } from "event-sourced-collection/browser";
-import type {
-  CollectionDef,
-  EventSourcedDB,
-  EventSourcedHooks,
-  OutboundEvent,
-  PullResponse,
-  PushResponse,
+import {
+  createHttpTransport,
+  defineCollections,
+  type EventSourcedDB,
+  type EventSourcedHooks,
 } from "event-sourced-collection";
 import { toast } from "sonner";
 
-// Row shapes stored in SQLite — one type per registered collection below.
 export type User = {
   id: string;
   name: string;
@@ -49,82 +47,40 @@ export type Todo = {
   updatedAt: number;
 };
 
-// Singleton app preferences. Use id `"app"` (see APP_SETTINGS_ID in app-settings.ts).
-// `syncEnabled` is mirrored to `db.setSyncEnabled()` so the Settings toggle controls push/pull.
+// Domain preferences only; syncEnabled is persisted and exposed by the engine.
 export type AppSettings = {
   id: string;
   theme: "light" | "dark";
   language: string;
-  syncEnabled: boolean;
 };
 
-// Keys must match the `collections` object passed to createBrowserEventSourcedDB.
-type AppCollectionDefs = {
-  users: CollectionDef<User, string>;
-  todos: CollectionDef<Todo, string>;
-  settings: CollectionDef<AppSettings, string>;
-};
+export const appCollections = defineCollections({
+  users: {
+    getKey: (user: User) => user.id,
+    indexes: [{ select: (user: User) => user.id, name: "by-id" }],
+  },
+  todos: {
+    getKey: (todo: Todo) => todo.id,
+    indexes: [
+      { select: (todo: Todo) => todo.id, name: "by-id" },
+      { select: (todo: Todo) => todo.userId, name: "by-user" },
+      { select: (todo: Todo) => todo.status, name: "by-status" },
+      { select: (todo: Todo) => todo.title, name: "by-title" },
+    ],
+  },
+  settings: { getKey: (settings: AppSettings) => settings.id },
+});
 
-export type AppDb = EventSourcedDB<AppCollectionDefs>;
+export type AppDb = EventSourcedDB<typeof appCollections>;
 
-const CLIENT_ID_STORAGE_KEY = "example-sync-client-id";
+const sync = createHttpTransport({
+  push: "/api/sync/events",
+  pull: "/api/sync/events",
+  headers: () => ({
+    Authorization: `Bearer ${localStorage.getItem("accessToken") ?? ""}`,
+  }),
+});
 
-/** Stable device id across reloads so the server can attribute events. */
-function getPersistedClientId(): string | undefined {
-  if (typeof window === "undefined") return undefined;
-
-  try {
-    const existing = localStorage.getItem(CLIENT_ID_STORAGE_KEY);
-    if (existing) return existing;
-
-    const created = crypto.randomUUID();
-    localStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
-    return created;
-  } catch {
-    return crypto.randomUUID();
-  }
-}
-
-const getAccessToken = (): string => localStorage.getItem("accessToken") ?? "";
-
-// Upload pending outbox rows. Called by db.sync() / db.manualSync() when sync is enabled.
-async function pushEvents(events: ReadonlyArray<OutboundEvent>): Promise<PushResponse> {
-  const response = await fetch("/api/sync/events", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${getAccessToken()}`,
-    },
-    body: JSON.stringify(events),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Push events failed with HTTP ${response.status}`);
-  }
-
-  return response.json() as Promise<PushResponse>;
-}
-
-// Download server events newer than the last synced globalSeq in inbox.
-async function pullEvents({ since }: { since: number }): Promise<PullResponse> {
-  const response = await fetch(`/api/sync/events?since=${encodeURIComponent(String(since))}`, {
-    headers: {
-      Accept: "application/json",
-      Authorization: `Bearer ${getAccessToken()}`,
-    },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Pull events failed with HTTP ${response.status}`);
-  }
-
-  return response.json() as Promise<PullResponse>;
-}
-
-/**
- * Observe-only lifecycle hooks. Throws are swallowed by the package so these
- * must never drive control flow — toast / log only.
- */
 const syncHooks: EventSourcedHooks = {
   onReady: ({ clientId, pullCursor }) => {
     if (import.meta.env.DEV) {
@@ -136,9 +92,6 @@ const syncHooks: EventSourcedHooks = {
   },
   onDeadLetter: (entry) => {
     console.warn("Event moved to dead letter", entry);
-    // toast.warning("Event moved to dead letter", {
-    //   description: `${entry.collectionId}/${String(entry.key)} — ${entry.message}`,
-    // });
   },
   onBackendMismatch: ({ expected, received, policy }) => {
     toast.message("Sync backend changed", {
@@ -153,29 +106,10 @@ const syncHooks: EventSourcedHooks = {
   },
 };
 
-// Lazy singleton: ensureDb() opens SQLite once; db proxy forwards after init.
-const { ensureDb, db } = createBrowserEventSourcedDB<AppCollectionDefs>({
+export const { ensureDb, db } = createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
-  // debug: import.meta.env.DEV,
-  clientId: getPersistedClientId(),
-  collections: {
-    users: {
-      getKey: (user: User) => user.id,
-      indexes: [{ select: (user: User) => user.id, indexType: BasicIndex, name: "by-id" }],
-    },
-    todos: {
-      getKey: (todo: Todo) => todo.id,
-      indexes: [
-        { select: (todo: Todo) => todo.id, indexType: BasicIndex, name: "by-id" },
-        { select: (todo: Todo) => todo.userId, indexType: BasicIndex, name: "by-user" },
-        { select: (todo: Todo) => todo.status, indexType: BasicIndex, name: "by-status" },
-        { select: (todo: Todo) => todo.title, indexType: BasicIndex, name: "by-title" },
-      ],
-    },
-    settings: { getKey: (settings: AppSettings) => settings.id },
-  },
-  syncEnabled: true,
-  sync: { pushEvents, pullEvents },
+  collections: appCollections,
+  sync,
   eventSchemaVersion: 1,
   pullOverlap: 5,
   conflictDetection: true,
@@ -184,7 +118,8 @@ const { ensureDb, db } = createBrowserEventSourcedDB<AppCollectionDefs>({
     baseDelayMs: 1_000,
     maxDelayMs: 5 * 60_000,
   },
-  pushBatchSize: 100,
+  pushBatchSize: 20,
+  maxPushBytes: 1_000_000,
   backendMismatch: "resetCursor",
   hooks: syncHooks,
   modules: async () => {
@@ -205,5 +140,3 @@ const { ensureDb, db } = createBrowserEventSourcedDB<AppCollectionDefs>({
     };
   },
 });
-
-export { db, ensureDb };

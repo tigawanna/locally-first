@@ -18,7 +18,12 @@ export type {
 } from "./persisted-collection";
 
 export type MutationType = "insert" | "update" | "delete";
-export type OutboxSyncStatus = "pending" | "synced" | "failed";
+/**
+ * `prepared` means the outbox write is durable but the matching domain mutation
+ * has not yet been reconciled. Prepared rows are never pushed until recovery
+ * confirms that the domain state committed.
+ */
+export type OutboxSyncStatus = "prepared" | "pending" | "synced" | "failed";
 
 /**
  * What to do when a pulled event targets a collection this client does not know
@@ -41,10 +46,9 @@ export type UnknownEventHandling = "skip" | "fail";
  * What to do when the server reports a different backend identity than the one
  * this client last synced with — typically a wiped or swapped database.
  *
- * - `resetCursor` (default) clears the inbox, re-pulls from zero, and requeues
- *   every retained outbox event so local history is re-uploaded to the new
- *   backend. Replay and push are both idempotent by `eventId`, so this is the
- *   least destructive way to recover. Note that events already removed by
+ * - `resetCursor` (default) rebuilds the local replica: clears materialized
+ *   synced rows and row watermarks, issues a new client id, requeues retained
+ *   non-local-only history, and pulls from zero. Events already removed by
  *   {@link PruneOptions | pruning} cannot be re-uploaded.
  * - `fail` surfaces an error and leaves the cursor alone.
  * - `ignore` carries on with the old cursor, which will usually mean the client
@@ -91,9 +95,8 @@ export type OutboxEntry = {
   /** Version of the payload shape, for upcasting on replay. */
   schemaVersion: number;
   /**
-   * Row version this mutation was authored against, used for server-side
-   * conflict detection. Null when conflict detection is disabled or the row was
-   * previously unknown.
+   * Row version this mutation was authored against. Always captured locally for
+   * recovery; sent to the server only when `conflictDetection` is enabled.
    */
   baseVersion: string | null;
   timestamp: number;
@@ -110,8 +113,8 @@ export type OutboxEntry = {
   retryable: boolean | null;
   /**
    * True when this event replaces a chain of local mutations for the same row.
-   * Servers should merge it with any newer events for that row, not drop them.
-   * See `docs/sync.md`.
+   * Its full-row payload is an ordinary ordered write; servers should not merge
+   * it with newer events. See `docs/sync.md`.
    */
   compaction?: boolean;
   /** When this device squashed the chain. Absent on ordinary events. */
@@ -189,6 +192,8 @@ export type SyncMetaEntry = {
    */
   clientId?: string | null;
   pullCursor: number;
+  /** Device-local automatic-sync preference. Null on rows written by older versions. */
+  syncEnabled?: boolean | null;
   lastSyncAt: number | null;
   lastError: string | null;
 };
@@ -284,6 +289,7 @@ export type PullResponse = {
  */
 export type PushEventsFn = (
   events: ReadonlyArray<OutboundEvent>,
+  context?: SyncOptions,
 ) => Promise<PushResponse | ReadonlyArray<PushConfirmation>>;
 
 /**
@@ -299,7 +305,10 @@ export type PushEventsFn = (
  * }
  * ```
  */
-export type PullEventsFn = (params: { since: number }) => Promise<PullResponse>;
+export type PullEventsFn = (
+  params: { since: number },
+  context?: SyncOptions,
+) => Promise<PullResponse>;
 
 /**
  * Lowest-level sync backend: push outbound events and pull since a cursor.
@@ -319,7 +328,7 @@ export type PullEventsFn = (params: { since: number }) => Promise<PullResponse>;
 export type SyncTransport = {
   push: PushEventsFn;
   /** Pull events strictly after `since` (the client's last known `globalSeq`). */
-  pull: (since: number) => Promise<PullResponse>;
+  pull: (since: number, context?: SyncOptions) => Promise<PullResponse>;
 };
 
 /**
@@ -352,9 +361,9 @@ export type OutboundEvent = {
   clientId: string;
   schemaVersion: number;
   /**
-   * The row version this mutation was authored against. Informational only: the
-   * server reports what this event overwrote but never rejects it as stale.
-   * See `docs/sync.md`.
+   * The row version this mutation was authored against. Present when the client
+   * enabled `conflictDetection`; servers should reject stale writes with code
+   * `CONFLICT`. Null means the row was unknown or conflict detection was off.
    */
   baseVersion: string | null;
   timestamp: number;
@@ -656,6 +665,33 @@ export type PruneResult = {
 /** Which entry point started a sync. */
 export type SyncTrigger = "sync" | "manualSync";
 
+export type SyncOptions = {
+  /** Cancels queued work, transport calls, and replay loops. */
+  signal?: AbortSignal;
+};
+
+export type AutoSyncOptions = SyncOptions & {
+  /** Periodic fallback. Omit (or use 0) for event/connectivity-driven sync only. */
+  intervalMs?: number;
+  /** Coalesces outbox changes into one sync. Defaults to 250ms. */
+  debounceMs?: number;
+  /** Sync when pending outbox rows change. Defaults to true. */
+  onPending?: boolean;
+  /** Platform-neutral connectivity check. Defaults to online. */
+  isOnline?: () => boolean;
+  /** Called after a sync result contains errors. */
+  onError?: (result: SyncResult) => void;
+  /** Delay before retrying a failed automatic sync. Defaults to 5 seconds. */
+  retryDelayMs?: number;
+};
+
+export type AutoSyncController = {
+  /** Stops timers/listeners and aborts the controller's current sync. */
+  stop: () => void;
+  /** Requests an immediate sync, coalescing with any pending automatic run. */
+  syncNow: () => Promise<SyncResult>;
+};
+
 /** Which stage of a sync an error came from. */
 export type SyncPhase = "push" | "pull" | "replay";
 
@@ -731,9 +767,9 @@ export interface EventSourcedSharedOptions {
    */
   sync?: SyncHandlersConfig | SyncUrlConfig | SyncTransport;
   /**
-   * Whether sync may run. Defaults to `true`. This is only the **initial**
-   * default — toggle later with `db.setSyncEnabled()` (e.g. from a Settings
-   * row) without recreating the database.
+   * Whether sync may run. An explicit value overrides the stored device-local
+   * preference on startup. Omit it to reuse the value persisted by
+   * `db.setSyncEnabled()`; the default for a new database is `true`.
    */
   syncEnabled?: boolean;
   /**
@@ -772,6 +808,12 @@ export interface EventSourcedSharedOptions {
    * `BEGIN IMMEDIATE`). A small value like `5` is belt-and-suspenders.
    */
   pullOverlap?: number;
+  /**
+   * Maximum number of advancing pages fetched by one pull. Defaults to 1000.
+   * A limit is reported as `PullPageLimitError` instead of looping forever on a
+   * misbehaving server.
+   */
+  maxPullPages?: number;
   /**
    * When `true` (default), this device's own events that come back on pull are
    * written to the inbox as already-resolved rows (echo bookkeeping). Set
@@ -853,16 +895,15 @@ export interface EventSourcedSharedOptions {
   syncBatch?: SyncBatchOptions;
   /**
    * What to do when the server reports a different `backendId` than last sync
-   * (wiped or swapped database). Defaults to `"resetCursor"`: clear the inbox,
-   * pull from zero, and requeue retained outbox events. See
+   * (wiped or swapped database). Defaults to `"resetCursor"`: rebuild local
+   * materialized state and pull authoritatively from zero. See
    * {@link BackendMismatchPolicy}.
    */
   backendMismatch?: BackendMismatchPolicy;
   /**
-   * Tracks a per-row version index and stamps `baseVersion` on outgoing events
-   * so the server can reject stale writes with `CONFLICT`. Off by default
-   * because it writes the index on every mutation and every replay — turn on
-   * when concurrent edits across devices matter.
+   * Sends `baseVersion` on outgoing events so the server can reject stale writes
+   * with `CONFLICT`. Per-row watermarks are always maintained for convergence;
+   * this flag controls only the upstream conflict check.
    */
   conflictDetection?: boolean;
   /**
@@ -889,7 +930,7 @@ export type EventSourcedOptions<TDefs extends Record<string, CollectionDefConstr
     /**
      * User collection registry. Object keys become collection ids on the wire and
      * must not collide with reserved names (`outbox`, `inbox`, `deadletter`,
-     * `syncmeta`, `rowversions`).
+     * `syncmeta`, `rowversions`, `outboxjournal`).
      */
     collections: TDefs;
   };
@@ -930,7 +971,7 @@ export type EventSourcedDBConfig<TDefs extends Record<string, CollectionDefConst
  *
  * async function useDb(db: EventSourcedDB<Defs>) {
  *   await db.collections.todos.insert({ id: "t1", title: "Hi", done: false }).isPersisted.promise
- *   db.setSyncEnabled(true)
+ *   await db.setSyncEnabled(true)
  *   const result = await db.sync()
  *   if (result.deadLettered > 0) await db.retryDeadLetter()
  *   const stop = db.subscribeSyncStatus((status) => console.log(status.pendingCount))
@@ -940,17 +981,22 @@ export type EventSourcedDBConfig<TDefs extends Record<string, CollectionDefConst
  */
 export type EventSourcedDB<TDefs extends Record<string, CollectionDefConstraint>> = {
   collections: CollectionMap<TDefs> & ReservedCollections;
-  sync: () => Promise<SyncResult>;
-  manualSync: () => Promise<ManualSyncResult>;
+  sync: (options?: SyncOptions) => Promise<SyncResult>;
+  manualSync: (options?: SyncOptions) => Promise<ManualSyncResult>;
   getSyncEnabled: () => boolean;
-  setSyncEnabled: (enabled: boolean) => void;
+  /** Updates the in-memory gate immediately and persists the device-local preference. */
+  setSyncEnabled: (enabled: boolean) => Promise<void>;
+  /** Emits the current preference immediately, then on every change. */
+  subscribeSyncEnabled: (listener: (enabled: boolean) => void) => () => void;
+  /** Starts framework-neutral startup/reconnect/foreground/pending sync scheduling. */
+  startAutoSync: (options?: AutoSyncOptions) => AutoSyncController;
   getSyncStatus: () => SyncStatus;
   subscribeSyncStatus: (listener: (status: SyncStatus) => void) => () => void;
   /**
-   * Retries dead-lettered events.
-   * Outbound events are pushed directly to the sync transport (not requeued).
-   * Inbound events are requeued into the inbox and replayed. Omit `eventId` to
-   * retry everything. Returns how many were cleared from the dead-letter queue.
+   * Retries dead-lettered events. Superseded outbound entries are discarded;
+   * current entries are retried without overwriting newer row state. Inbound
+   * events are requeued into the inbox and replayed. Omit `eventId` to retry
+   * everything. Returns how many were cleared from the dead-letter queue.
    */
   retryDeadLetter: (eventId?: string) => Promise<number>;
   /** Permanently drops dead-lettered events. Returns how many were dropped. */

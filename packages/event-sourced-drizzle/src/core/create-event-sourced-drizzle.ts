@@ -21,7 +21,6 @@ import type {
 import { createSyncTransport } from "./sync";
 import type { NormalizedSyncTransport } from "./sync";
 import { createTransact, getActiveTransactionImpl } from "./transaction";
-import type { TransactFn } from "./transaction";
 import { createOptimisticStateTracker } from "./optimistic-state";
 import type { OptimisticStateTracker } from "./optimistic-state";
 import type {

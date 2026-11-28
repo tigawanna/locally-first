@@ -39,7 +39,7 @@ describe("node event-sourced collection (sqlite)", () => {
       type: "insert",
       key: "t1",
       clientId: "device-1",
-      syncStatus: "pending",
+      syncStatus: "prepared",
     });
   });
 

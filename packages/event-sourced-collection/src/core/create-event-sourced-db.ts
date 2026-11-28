@@ -6,11 +6,15 @@ import {
   DEFAULT_EVENT_SCHEMA_VERSION,
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_MAX_DELAY_MS,
+  DEFAULT_MAX_PULL_PAGES,
   INBOX_ID,
+  INTERNAL_SCHEMA_VERSION,
   OUTBOX_ID,
+  OUTBOXJOURNAL_ID,
   ROWVERSIONS_ID,
   SYNCMETA_ID,
   SYNC_LOCK_PREFIX,
+  SYNCMETA_KEY,
 } from "../internal/constants";
 import { pendingLocalOnlyOutbox } from "../internal/collection-queries";
 import {
@@ -20,10 +24,16 @@ import {
   nextLocalSeq,
 } from "../internal/compact-outbox";
 import { createOutboxWriteGate } from "../internal/outbox-gate";
+import { recoverOutbox, type OutboxJournalEntry } from "../internal/outbox-recovery";
 import { createHookEmitter } from "../internal/hooks";
 import { replayInbox } from "../internal/replay";
 import { createSerialQueue } from "../internal/serial-queue";
-import { ensureSyncMeta, readPullCursor, resolveClientId } from "../internal/sync-meta";
+import {
+  ensureSyncMeta,
+  readPullCursor,
+  resolveClientId,
+  writeSyncEnabled,
+} from "../internal/sync-meta";
 import type {
   AcceptMutationsCollection,
   MetaCollections,
@@ -32,9 +42,12 @@ import type {
 } from "../internal/types";
 import { createEventSourcedLogger } from "../utils/logger";
 import { generateEventId } from "../utils/uuid";
+import { createAutoSyncController } from "./auto-sync";
 import { createSyncTransport } from "./sync";
 import { resolvePushLimits } from "./sync-presets";
 import type {
+  AutoSyncController,
+  AutoSyncOptions,
   CollectionMap,
   DeadLetterEntry,
   EventSourcedDB,
@@ -122,6 +135,7 @@ export async function createEventSourcedDB<
   const clientId: ClientIdRef = { value: config.clientId ?? generateEventId() };
   const unknownEventHandling = config.unknownEventHandling ?? "skip";
   const pullOverlap = Math.max(0, config.pullOverlap ?? 0);
+  const maxPullPages = Math.max(1, Math.floor(config.maxPullPages ?? DEFAULT_MAX_PULL_PAGES));
   const recordLocalEchoes = config.recordLocalEchoes ?? true;
   const eventSchemaVersion = config.eventSchemaVersion ?? DEFAULT_EVENT_SCHEMA_VERSION;
   let pushLimits: SyncPushLimits = resolvePushLimits(config);
@@ -161,37 +175,53 @@ export async function createEventSourcedDB<
       config,
       OUTBOX_ID,
       (entry) => entry.eventId,
-      defaultSchemaVersion,
+      INTERNAL_SCHEMA_VERSION,
     ),
     inbox: createMetaCollection<InboxEntry>(
       config,
       INBOX_ID,
       (entry) => entry.eventId,
-      defaultSchemaVersion,
+      INTERNAL_SCHEMA_VERSION,
     ),
     deadletter: createMetaCollection<DeadLetterEntry>(
       config,
       DEADLETTER_ID,
       (entry) => entry.eventId,
-      defaultSchemaVersion,
+      INTERNAL_SCHEMA_VERSION,
     ),
     syncmeta: createMetaCollection<SyncMetaEntry>(
       config,
       SYNCMETA_ID,
       (entry) => entry.id,
-      defaultSchemaVersion,
+      INTERNAL_SCHEMA_VERSION,
     ),
     rowversions: createMetaCollection<RowVersionEntry>(
       config,
       ROWVERSIONS_ID,
       (entry) => entry.id,
-      defaultSchemaVersion,
+      INTERNAL_SCHEMA_VERSION,
     ),
   };
+  const journal = createMetaCollection<OutboxJournalEntry>(
+    config,
+    OUTBOXJOURNAL_ID,
+    (entry) => entry.id,
+    INTERNAL_SCHEMA_VERSION,
+  );
 
   const { outbox, inbox, deadletter, syncmeta, rowversions } = meta;
   outbox.createIndex((row) => row.collectionId, { name: "by-collection", indexType: BasicIndex });
   outbox.createIndex((row) => row.key, { name: "by-key", indexType: BasicIndex });
+  outbox.createIndex((row) => row.sync, { name: "by-sync", indexType: BasicIndex });
+  outbox.createIndex((row) => row.localSeq, { name: "by-local-seq", indexType: BasicIndex });
+  outbox.createIndex((row) => row.nextAttemptAt, {
+    name: "by-next-attempt",
+    indexType: BasicIndex,
+  });
+  outbox.createIndex((row) => row.timestamp, { name: "by-timestamp", indexType: BasicIndex });
+  inbox.createIndex((row) => row.sync, { name: "by-sync", indexType: BasicIndex });
+  inbox.createIndex((row) => row.globalSeq, { name: "by-global-seq", indexType: BasicIndex });
+  inbox.createIndex((row) => row.timestamp, { name: "by-timestamp", indexType: BasicIndex });
   const userCollections = {} as CollectionMap<TDefs>;
   const syncedCollections: Array<{
     collectionId: string;
@@ -210,6 +240,7 @@ export async function createEventSourcedDB<
 
     const mutationContext = {
       outbox,
+      journal,
       rowversions,
       collectionId,
       seq,
@@ -254,6 +285,47 @@ export async function createEventSourcedDB<
 
   let isSyncing = false;
   const statusListeners = new Set<(status: SyncStatus) => void>();
+  const syncEnabledListeners = new Set<(enabled: boolean) => void>();
+  const autoSyncControllers = new Set<AutoSyncController>();
+  const countedOutboxRows = new Map<
+    string,
+    { sync: boolean; syncStatus: OutboxEntry["syncStatus"] }
+  >();
+  let pendingOutboxCount = 0;
+  let failedOutboxCount = 0;
+
+  function countOutboxEntry(
+    entry: Pick<OutboxEntry, "sync" | "syncStatus"> | undefined,
+    direction: 1 | -1,
+  ): void {
+    if (!entry || entry.sync) return;
+    pendingOutboxCount += direction;
+    if (entry.syncStatus === "failed") failedOutboxCount += direction;
+  }
+
+  function rebuildOutboxCounts(): void {
+    countedOutboxRows.clear();
+    pendingOutboxCount = 0;
+    failedOutboxCount = 0;
+    for (const [eventId, entry] of outbox.state.entries()) {
+      countedOutboxRows.set(eventId, { sync: entry.sync, syncStatus: entry.syncStatus });
+      countOutboxEntry(entry, 1);
+    }
+  }
+
+  function updateOutboxCounts(keys: ReadonlyArray<string>): void {
+    for (const eventId of keys) {
+      const previous = countedOutboxRows.get(eventId);
+      countOutboxEntry(previous, -1);
+      const current = outbox.get(eventId);
+      if (current) {
+        countedOutboxRows.set(eventId, { sync: current.sync, syncStatus: current.syncStatus });
+        countOutboxEntry(current, 1);
+      } else {
+        countedOutboxRows.delete(eventId);
+      }
+    }
+  }
   let readStatus: () => SyncStatus = () => {
     throw new Error("sync status is not ready");
   };
@@ -265,7 +337,10 @@ export async function createEventSourcedDB<
   };
 
   const subscriptions = [
-    outbox.subscribeChanges(notifyStatus),
+    outbox.subscribeChanges((changes) => {
+      updateOutboxCounts(changes.map((change) => String(change.key)));
+      notifyStatus();
+    }),
     inbox.subscribeChanges(() => {}),
     deadletter.subscribeChanges(notifyStatus),
     syncmeta.subscribeChanges(notifyStatus),
@@ -274,8 +349,15 @@ export async function createEventSourcedDB<
   for (const collection of Object.values(meta)) {
     await collection.preload();
   }
+  await journal.preload();
 
   await ensureSyncMeta(syncmeta);
+
+  const storedSyncEnabled = syncmeta.get(SYNCMETA_KEY)?.syncEnabled ?? null;
+  syncEnabled = config.syncEnabled ?? storedSyncEnabled ?? true;
+  if (config.syncEnabled !== undefined || storedSyncEnabled === null) {
+    await writeSyncEnabled(syncmeta, syncEnabled);
+  }
 
   clientId.value = await resolveClientId(syncmeta, config.clientId, generateEventId);
 
@@ -287,6 +369,15 @@ export async function createEventSourcedDB<
   for (const collection of Object.values(userCollections)) {
     await collection.preload();
   }
+
+  const recovery = await recoverOutbox({
+    journal,
+    outbox,
+    targets: replayTargets,
+    rowversions,
+  });
+  seq.value = nextLocalSeq(outbox);
+  log.info("outbox recovery complete", recovery);
 
   log.info("preloaded collections", {
     outboxCount: outbox.state.size,
@@ -319,6 +410,7 @@ export async function createEventSourcedDB<
   };
 
   await replayInbox(inbox, replayContext);
+  rebuildOutboxCounts();
 
   emit("onReady", { clientId: clientId.value, pullCursor: readPullCursor(syncmeta, inbox) });
 
@@ -328,6 +420,7 @@ export async function createEventSourcedDB<
 
   const runtime = {
     outbox,
+    journal,
     inbox,
     deadletter,
     syncmeta,
@@ -341,6 +434,7 @@ export async function createEventSourcedDB<
     log,
     retry,
     pullOverlap,
+    maxPullPages,
     recordLocalEchoes,
     sendPrevious,
     backendMismatch,
@@ -358,6 +452,7 @@ export async function createEventSourcedDB<
     },
     notifyStatus,
     statusListeners,
+    getOutboxCounts: () => ({ pending: pendingOutboxCount, failed: failedOutboxCount }),
   } satisfies SyncRuntime;
 
   const cycle = createSyncCycle(runtime);
@@ -368,25 +463,45 @@ export async function createEventSourcedDB<
     return syncEnabled;
   }
 
-  function setSyncEnabled(enabled: boolean): void {
+  async function setSyncEnabled(enabled: boolean): Promise<void> {
     syncEnabled = enabled;
     log.debug("sync enabled updated", { syncEnabled: enabled });
+    for (const listener of syncEnabledListeners) listener(enabled);
+    await writeSyncEnabled(syncmeta, enabled);
+  }
+
+  function subscribeSyncEnabled(listener: (enabled: boolean) => void): () => void {
+    syncEnabledListeners.add(listener);
+    listener(syncEnabled);
+    return () => syncEnabledListeners.delete(listener);
   }
 
   function dispose(): void {
     log.debug("disposing event-sourced db");
     statusListeners.clear();
+    syncEnabledListeners.clear();
+    for (const controller of autoSyncControllers) controller.stop();
+    autoSyncControllers.clear();
     for (const subscription of subscriptions) {
       subscription.unsubscribe();
     }
   }
 
-  return {
+  const database: EventSourcedDB<TDefs> = {
     collections,
     sync: cycle.sync,
     manualSync: cycle.manualSync,
     getSyncEnabled,
     setSyncEnabled,
+    subscribeSyncEnabled,
+    startAutoSync(options: AutoSyncOptions = {}): AutoSyncController {
+      let controller: AutoSyncController | null = null;
+      controller = createAutoSyncController(database, options, () => {
+        if (controller) autoSyncControllers.delete(controller);
+      });
+      if (!options.signal?.aborted) autoSyncControllers.add(controller);
+      return controller;
+    },
     getSyncStatus: cycle.getSyncStatus,
     subscribeSyncStatus: cycle.subscribeSyncStatus,
     retryDeadLetter: maintenance.retryDeadLetter,
@@ -407,10 +522,12 @@ export async function createEventSourcedDB<
       runExclusive(() =>
         cycle.withLock(
           () =>
-            outboxGate.run(() =>
-              compactOutbox(
+            outboxGate.run(async () => {
+              await recoverOutbox({ journal, outbox, targets: replayTargets, rowversions });
+              return compactOutbox(
                 syncedCollections,
                 outbox,
+                journal,
                 {
                   squash(pending) {
                     const latest = pending[pending.length - 1]!;
@@ -426,7 +543,7 @@ export async function createEventSourcedDB<
                       ids: {
                         outbox,
                         seq,
-                        eventId: anchor.eventId,
+                        eventId: generateEventId(),
                         txId: anchor.txId,
                         timestamp: anchor.timestamp,
                         localSeq: anchor.localSeq,
@@ -450,7 +567,7 @@ export async function createEventSourcedDB<
                       ids: {
                         outbox,
                         seq,
-                        eventId: current.eventId,
+                        eventId: generateEventId(),
                         txId: current.txId,
                         timestamp: current.timestamp,
                         localSeq: current.localSeq,
@@ -459,12 +576,14 @@ export async function createEventSourcedDB<
                   },
                 },
                 (eventId) => outboxGate.isReserved(eventId),
-              ),
-            ),
+              );
+            }),
           { compacted: 0, removed: 0, deferred: true },
         ),
       ),
     resetLocalReplica: maintenance.resetLocalReplica,
     dispose,
   };
+
+  return database;
 }

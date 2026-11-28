@@ -30,8 +30,8 @@ export type UseEnsureDbResult =
  * const { ready, error } = useEnsureDb({
  *   ensureDb,
  *   deps: [isAuthenticated],
- *   onReady: (db) => {
- *     db.setSyncEnabled(isAuthenticated && settings.syncEnabled)
+ *   onReady: async (db) => {
+ *     await db.setSyncEnabled(isAuthenticated && settings.syncEnabled)
  *     if (db.getSyncEnabled()) void db.sync()
  *   },
  * })

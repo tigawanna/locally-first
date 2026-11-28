@@ -25,6 +25,8 @@ export type ReplayMutation = {
 
 export type AcceptMutationsCollection = {
   id?: string;
+  get?: (key: string | number) => Record<string, unknown> | undefined;
+  has?: (key: string | number) => boolean;
   utils: {
     acceptMutations?: (transaction: { mutations: Array<ReplayMutation> }) => Promise<void> | void;
   };

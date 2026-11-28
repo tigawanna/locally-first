@@ -3,6 +3,8 @@ import { and, eq, queryOnce, type Collection } from "@tanstack/db";
 import type { SeqCounter } from "../core/event-sourced-db/refs";
 import type { CompactOutboxResult, OutboxEntry } from "../core/types";
 import { readOutboxEntry } from "./collection-queries";
+import { journalOutboxReplacement, type OutboxJournalEntry } from "./outbox-recovery";
+import { runOutboxTransaction } from "./outbox-transaction";
 
 /**
  * Outbox events for one row that have not been pushed yet, oldest first.
@@ -88,16 +90,20 @@ export function canSquash(pending: readonly OutboxEntry[]): boolean {
   );
 }
 
-/** Deletes the unpushed outbox events and inserts the row that replaces them. */
+/** Atomically replaces an unpushed chain, with a durable recovery journal. */
 export async function replaceUnpushedOutboxEvents(
   outbox: Collection<OutboxEntry, string>,
+  journal: Collection<OutboxJournalEntry, string>,
   unpushedEvents: readonly OutboxEntry[],
   outboxRow: OutboxEntry,
 ): Promise<void> {
-  for (const existing of unpushedEvents) {
-    await outbox.delete(existing.eventId).isPersisted.promise;
-  }
-  await outbox.insert(outboxRow).isPersisted.promise;
+  await journalOutboxReplacement(journal, unpushedEvents, outboxRow);
+  await runOutboxTransaction(outbox, () => {
+    for (const existing of unpushedEvents) {
+      outbox.delete(existing.eventId);
+    }
+    outbox.insert(outboxRow);
+  });
 }
 
 export type CompactableCollection = {
@@ -206,9 +212,9 @@ async function dropEvents(
   outbox: Collection<OutboxEntry, string>,
   events: readonly OutboxEntry[],
 ): Promise<void> {
-  for (const event of events) {
-    await outbox.delete(event.eventId).isPersisted.promise;
-  }
+  await runOutboxTransaction(outbox, () => {
+    for (const event of events) outbox.delete(event.eventId);
+  });
 }
 
 /**
@@ -218,6 +224,7 @@ async function dropEvents(
  */
 async function collapseClosedLife(
   outbox: Collection<OutboxEntry, string>,
+  journal: Collection<OutboxJournalEntry, string>,
   life: readonly OutboxEntry[],
   factory: CompactFactory,
   isReserved: (eventId: string) => boolean,
@@ -241,13 +248,19 @@ async function collapseClosedLife(
 
   const lastSynced = prefix.at(-1)!;
   const current = suffix.at(-1)!;
-  await replaceUnpushedOutboxEvents(outbox, suffix, factory.deleteRow(lastSynced, current));
+  await replaceUnpushedOutboxEvents(
+    outbox,
+    journal,
+    suffix,
+    factory.deleteRow(lastSynced, current),
+  );
   return { compacted: 1, removed: suffix.length - 1 };
 }
 
 export async function compactOutbox(
   collections: readonly CompactableCollection[],
   outbox: Collection<OutboxEntry, string>,
+  journal: Collection<OutboxJournalEntry, string>,
   factory: CompactFactory,
   isReserved: (eventId: string) => boolean = () => false,
 ): Promise<CompactOutboxResult> {
@@ -268,14 +281,14 @@ export async function compactOutbox(
       const { closed, open } = splitLives(events);
 
       for (const life of closed) {
-        const outcome = await collapseClosedLife(outbox, life, factory, isReserved);
+        const outcome = await collapseClosedLife(outbox, journal, life, factory, isReserved);
         compacted += outcome.compacted;
         removed += outcome.removed;
       }
 
       const chain = foldableTail(open, isReserved);
       if (!canSquash(chain)) continue;
-      await replaceUnpushedOutboxEvents(outbox, chain, factory.squash(chain));
+      await replaceUnpushedOutboxEvents(outbox, journal, chain, factory.squash(chain));
       compacted += 1;
       removed += chain.length - 1;
     }

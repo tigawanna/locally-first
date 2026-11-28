@@ -1,12 +1,11 @@
 import { Activity, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { useManualSync } from "event-sourced-collection/react";
+import { useDbManualSync } from "event-sourced-collection/react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { APP_SETTINGS_ID } from "@/data-access-layer/app-settings";
-import { ensureDb } from "@/data-access-layer/collections";
+import { db } from "@/data-access-layer/collections";
 import { manualSyncEvents } from "@/data-access-layer/sync-events";
 
 import { DeadLetterList } from "./DeadLetterList";
@@ -24,9 +23,8 @@ const EVENT_TAB_HINTS: Record<EventTab, string> = {
 
 export function EventsView() {
   const [tab, setTab] = useState<EventTab>("outbox");
-  const { syncEnabled, syncing, syncMessage, runSync } = useManualSync({
-    settingsId: APP_SETTINGS_ID,
-    ensureDb,
+  const { syncEnabled, syncing, syncMessage, runSync } = useDbManualSync({
+    db,
     sync: manualSyncEvents,
   });
 

@@ -1,4 +1,4 @@
-import type { Collection } from "@tanstack/db";
+import { BasicIndex, type Collection } from "@tanstack/db";
 
 import type { EventSourcedLogger } from "../../utils/logger";
 import type { EventSourcedDBConfig } from "../types";
@@ -47,6 +47,7 @@ export function createMetaCollection<TEntry extends object>(
     getKey,
     persistence: config.persistence,
     schemaVersion,
+    gcTime: Number.POSITIVE_INFINITY,
   });
 
   return config.createCollection(options);
@@ -69,7 +70,7 @@ export function applyCollectionIndexes(
     for (const indexDef of indexes) {
       indexable.createIndex(indexDef.select as (row: Record<string, unknown>) => unknown, {
         name: indexDef.name,
-        indexType: indexDef.indexType,
+        indexType: indexDef.indexType ?? BasicIndex,
       });
 
       log.debug("registered collection index", { collectionId, name: indexDef.name });

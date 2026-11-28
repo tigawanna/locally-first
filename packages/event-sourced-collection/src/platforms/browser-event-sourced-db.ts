@@ -1,6 +1,7 @@
 import {
   createEventSourcedDBHandle,
   resolveModules,
+  sharedDbOptions,
   type ModulesInput,
 } from "../core/create-event-sourced-db-handle";
 import type {
@@ -129,24 +130,7 @@ export function createBrowserEventSourcedDB<
         persistedCollectionOptions:
           modules.persistedCollectionOptions as PersistedCollectionOptionsFn,
         collections: config.collections,
-        sync: config.sync,
-        syncEnabled: config.syncEnabled,
-        schemaVersion: config.schemaVersion,
-        debug: config.debug,
-        clientId: config.clientId,
-        unknownEventHandling: config.unknownEventHandling,
-        pullOverlap: config.pullOverlap,
-        eventSchemaVersion: config.eventSchemaVersion,
-        upcastEvent: config.upcastEvent,
-        retry: config.retry,
-        pushBatchSize: config.pushBatchSize,
-        syncBatch: config.syncBatch,
-        maxPushBytes: config.maxPushBytes,
-        syncPreset: config.syncPreset,
-        recordLocalEchoes: config.recordLocalEchoes,
-        backendMismatch: config.backendMismatch,
-        conflictDetection: config.conflictDetection,
-        hooks: config.hooks,
+        ...sharedDbOptions(config),
         lock: config.lock === null ? undefined : (config.lock ?? createWebLocksSyncLock()),
         lockName: config.databaseName,
         close: platform.close,

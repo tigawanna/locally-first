@@ -245,20 +245,33 @@ export type EventSourcedHooks = {
 
 ---
 
-### 5.2 Push 100 compacted events
+### 5.2 Push bounded compacted events
 
 **Status:** Not Implemented
 
-`event-sourced-collection` now pushes at most **100 events per request** (`MAX_PUSH_BATCH_SIZE`). With `compactOnWrite`, those 100 are dirty rows, not keystrokes: repeated edits of one row stay one event. `remotePushEvents` already accepts an array of that size and has no smaller cap. This engine does not produce or understand that batch yet.
+`event-sourced-collection` defaults to **20 events per request**, clamps
+`pushBatchSize` to 1–100, and can also cap request bytes with `maxPushBytes`. With
+`compactOnWrite`, repeated edits of one row stay one full-row event, not one event
+per keystroke. `remotePushEvents` already accepts arrays and has no smaller cap.
+This engine does not yet produce or understand compacted batches.
 
 **Implement:**
 
-- Clamp `pushBatchSize` to 1–100. The default stays 100, matching this engine's `DEFAULT_PUSH_BATCH_SIZE` and the collection hard cap.
-- `compactOnWrite` (default `true`). An update folds the unsynced insert/update tail for that row into one event with `compaction: true` and `compactedAt`. Keep that event's `eventId`, `localSeq`, and `txId` so it stays in its transaction. Do not rewrite a row whose push is already in flight.
+- Clamp `pushBatchSize` to 1–100. This engine's own default can remain 100, but note
+  that the collection client's default is now 20; both share the 100-event hard cap.
+- `compactOnWrite` (default `true`). An update folds the unsynced insert/update tail
+  for that row into one full-row event with `compaction: true` and `compactedAt`.
+  Keep that event's `eventId`, `localSeq`, and `txId` so it stays in its transaction.
+  Do not rewrite a row whose push is already in flight.
 - `compact()` folds only that unsynced tail. Events the server has already accepted stay.
-- Put `compaction` and `compactedAt` on `OutboundEvent` in `src/core/protocol.ts` and send them. Mirror the fields in `event-sourced-collection` (already there) and persist them in `apps/example/src/server/sync/remote.ts`.
-- On ingest, merge a compacted event with newer events for that row. Do not drop those newer events. See `event-sourced-collection/docs/compaction.md`.
-- `syncBatch` (`minEvents` and/or `delayMinutes`) holds only the push. Pull still runs. Report the hold on the result instead of throwing. A failed push must not move `lastSyncAt`. `minEvents` counts outbox rows, so one compacted row counts once.
+- Put `compaction` and `compactedAt` on `OutboundEvent` in `src/core/protocol.ts` and
+  send them. Mirror the fields in `event-sourced-collection` (already there) and
+  persist them in `apps/example/src/server/sync/remote.ts`.
+- On ingest, treat a compacted event as an ordinary full-row write. It is not a delta
+  and does not require field overlay. See `event-sourced-collection/docs/sync.md`.
+- `syncBatch` (`minEvents` and/or `delayMinutes`) holds only the push. Pull still runs.
+  Report the hold on the result instead of throwing. A failed push must not move
+  `lastSyncAt`. `minEvents` counts outbox rows, so one compacted row counts once.
 
 **Priority:** High - This is the batch the collection client already sends
 

@@ -8,11 +8,24 @@ import type {
   ServerEvent,
   SyncMetaEntry,
 } from "../core/types";
+import { generateEventId } from "../utils/uuid";
+import { throwIfAborted, withAbort } from "./abort";
 import { syncedOutboxEntries } from "./collection-queries";
 import { DEFAULT_EVENT_SCHEMA_VERSION } from "./constants";
-import { handleReplayFailure, replayEvent, resolveInboxEntry } from "./replay";
-import { readBackendId, readPullCursor, writeBackendId, writePullCursor } from "./sync-meta";
-import type { ReplayContext } from "./types";
+import {
+  handleReplayFailure,
+  isEventAlreadyApplied,
+  replayEvent,
+  resolveInboxEntry,
+} from "./replay";
+import {
+  readBackendId,
+  readPullCursor,
+  writeBackendId,
+  writeBackendReset,
+  writePullCursor,
+} from "./sync-meta";
+import type { AcceptMutationsCollection, ReplayContext } from "./types";
 
 export type PullOutcome = {
   pulled: number;
@@ -22,20 +35,17 @@ export type PullOutcome = {
   requeued: number;
 };
 
+/** Thrown when a server keeps returning advancing pages beyond the safety limit. */
+export class PullPageLimitError extends Error {
+  constructor(readonly maxPages: number) {
+    super(`Pull exceeded the ${maxPages} page safety limit`);
+    this.name = "PullPageLimitError";
+  }
+}
+
 /**
  * Thrown when `backendMismatch` is `"fail"` and the server reports a different
  * `backendId` than this client last synced with (wiped or swapped event store).
- *
- * @example
- * ```ts
- * import { BackendMismatchError } from "event-sourced-collection"
- *
- * const result = await db.sync()
- * const mismatch = result.errors.find((error) => error instanceof BackendMismatchError)
- * if (mismatch) {
- *   console.error("backend changed", mismatch.expected, mismatch.received)
- * }
- * ```
  */
 export class BackendMismatchError extends Error {
   constructor(
@@ -55,30 +65,52 @@ export type PullArgs = {
   inbox: Collection<InboxEntry, string>;
   syncmeta: Collection<SyncMetaEntry, string>;
   pull: NonNullable<NormalizedSyncTransport["pull"]>;
-  clientId: string;
+  clientId: { value: string };
   pullOverlap: number;
-  /** When false, local-origin pulls advance the cursor without inbox rows. */
+  maxPullPages: number;
+  /** When false, resolved local-origin echoes advance the cursor without inbox rows. */
   recordLocalEchoes: boolean;
   backendMismatch: BackendMismatchPolicy;
   context: ReplayContext;
+  syncedCollections: ReadonlyArray<{
+    collectionId: string;
+    collection: Collection<Record<string, unknown>, string | number>;
+  }>;
+  replayTargets: Record<string, AcceptMutationsCollection>;
+  signal?: AbortSignal;
 };
 
 export async function pullInbox(args: PullArgs): Promise<PullOutcome> {
-  const { outbox, inbox, syncmeta, pull, clientId, pullOverlap, recordLocalEchoes, context } = args;
+  const {
+    outbox,
+    inbox,
+    syncmeta,
+    pull,
+    clientId,
+    pullOverlap,
+    maxPullPages,
+    recordLocalEchoes,
+    context,
+    signal,
+  } = args;
   const { log } = context;
 
+  throwIfAborted(signal);
   let pulled = 0;
   let skipped = 0;
   let deadLettered = 0;
   let requeued = 0;
   let hasMore = true;
+  let pages = 0;
   let cursor = Math.max(0, readPullCursor(syncmeta, inbox) - pullOverlap);
   let identityChecked = false;
 
   while (hasMore) {
+    throwIfAborted(signal);
     log.debug("pull inbox page", { since: cursor });
 
-    const response = await pull(cursor);
+    const response = await withAbort(pull(cursor, { signal }), signal);
+    pages++;
 
     log.debug("pull inbox response", {
       since: cursor,
@@ -105,16 +137,51 @@ export async function pullInbox(args: PullArgs): Promise<PullOutcome> {
     let halted = false;
 
     for (const event of sorted) {
-      if (isLocalOrigin(event, outbox, clientId)) {
+      throwIfAborted(signal);
+      const localOrigin = isLocalOrigin(event, outbox, clientId.value);
+
+      // Origin is only a bookkeeping shortcut once the row watermark proves
+      // the event is already materialized. A newer local event pulled after a
+      // concurrent remote edit must still be replayed.
+      if (
+        localOrigin &&
+        isEventAlreadyApplied(context.rowversions, event.collectionId, event.key, event.globalSeq)
+      ) {
         if (recordLocalEchoes) {
           await markInboxEventResolved(inbox, event);
         }
 
-        log.debug("pull skipped: event originated locally", {
+        log.debug("pull skipped: local event already covered by row watermark", {
           eventId: event.eventId,
           globalSeq: event.globalSeq,
           recorded: recordLocalEchoes,
         });
+        continue;
+      }
+
+      if (localOrigin && !recordLocalEchoes) {
+        const outcome = await replayEvent(context, event);
+        if (outcome.status === "halted") {
+          halted = true;
+          break;
+        }
+        if (outcome.status === "failed") {
+          if (!inbox.has(event.eventId)) {
+            await inbox.insert(toInboxEntry(event, false)).isPersisted.promise;
+          }
+          const resolution = await handleReplayFailure(
+            context,
+            inbox,
+            event,
+            outcome.error,
+            Date.now(),
+          );
+          if (resolution === "retry") {
+            halted = true;
+            break;
+          }
+          deadLettered++;
+        }
         continue;
       }
 
@@ -197,26 +264,49 @@ export async function pullInbox(args: PullArgs): Promise<PullOutcome> {
     cursor = nextCursor;
     await writePullCursor(syncmeta, cursor);
     hasMore = response.hasMore;
+    if (hasMore && pages >= maxPullPages) {
+      throw new PullPageLimitError(maxPullPages);
+    }
   }
 
-  log.info("pull inbox finished", { pulled, skipped, deadLettered, requeued, cursor });
+  log.info("pull inbox finished", { pulled, skipped, deadLettered, requeued, cursor, pages });
 
   return { pulled, skipped, deadLettered, requeued };
 }
 
 type ReconcileOutcome = { reset: false } | { reset: true; requeued: number };
 
-/**
- * Detects a wiped or swapped backend. Reports `reset` when the caller should
- * restart the pull from zero.
- */
+async function clearMaterializedState(args: PullArgs): Promise<void> {
+  for (const { collectionId, collection } of args.syncedCollections) {
+    const target = args.replayTargets[collectionId];
+    const rows = [...collection.state.entries()];
+    if (rows.length === 0 || !target?.utils.acceptMutations) continue;
+
+    await target.utils.acceptMutations({
+      mutations: rows.map(([key, row]) => ({
+        mutationId: generateEventId(),
+        type: "delete" as const,
+        key,
+        modified: row,
+        original: row,
+        changes: row,
+        collection: target,
+      })),
+    });
+  }
+
+  for (const id of args.context.rowversions.state.keys()) {
+    await args.context.rowversions.delete(id).isPersisted.promise;
+  }
+}
+
+/** Detects a wiped/swapped backend and commits an authoritative replica reset. */
 async function reconcileBackendIdentity(
   args: PullArgs,
   received: string,
 ): Promise<ReconcileOutcome> {
   const { syncmeta, inbox, backendMismatch, context } = args;
   const { log } = context;
-
   const stored = readBackendId(syncmeta);
 
   if (stored === received) return { reset: false };
@@ -245,7 +335,7 @@ async function reconcileBackendIdentity(
     return { reset: false };
   }
 
-  log.warn("sync backend identity changed; resetting pull cursor", {
+  log.warn("sync backend identity changed; rebuilding local replica", {
     expected: stored,
     received,
   });
@@ -254,10 +344,18 @@ async function reconcileBackendIdentity(
     await inbox.delete(entry.eventId).isPersisted.promise;
   }
 
-  const requeued = await requeueSyncedOutbox(args.outbox);
+  // A cursor reset alone cannot remove rows that existed only in the old
+  // backend. Clear materialized state and issue a new client id so retained and
+  // pruned local history can both replay from the replacement backend.
+  await clearMaterializedState(args);
+  args.clientId.value = generateEventId();
 
-  await writeBackendId(syncmeta, received);
-  await writePullCursor(syncmeta, 0);
+  const requeued = await requeueSyncedOutbox(args.outbox, context.localOnlyIds);
+
+  // Identity + cursor + client id are the commit marker. A crash before this
+  // write leaves the old identity in place, so the next sync safely repeats the
+  // rebuild; a crash after it pulls authoritatively from zero.
+  await writeBackendReset(syncmeta, received, args.clientId.value);
 
   log.info("sync backend identity reset complete", {
     backendId: received,
@@ -268,19 +366,16 @@ async function reconcileBackendIdentity(
   return { reset: true, requeued };
 }
 
-/**
- * Marks previously confirmed outbox events as pending again. The new backend
- * has never seen them, so without this the client keeps local rows it believes
- * are safely synced and never uploads them again. Servers deduplicate by
- * `eventId`, so re-pushing to a *restored* backend is a no-op.
- *
- * `baseVersion` is cleared because it refers to event ids from the old
- * backend's history, which the new one cannot resolve.
- */
-async function requeueSyncedOutbox(outbox: Collection<OutboxEntry, string>): Promise<number> {
+/** Requeues retained synced history, excluding collections now marked local-only. */
+async function requeueSyncedOutbox(
+  outbox: Collection<OutboxEntry, string>,
+  localOnlyIds: ReadonlySet<string>,
+): Promise<number> {
   const synced = await syncedOutboxEntries(outbox);
+  let requeued = 0;
 
   for (const entry of synced) {
+    if (localOnlyIds.has(entry.collectionId)) continue;
     await outbox.update(entry.eventId, (draft) => {
       draft.sync = false;
       draft.syncStatus = "pending";
@@ -292,9 +387,10 @@ async function requeueSyncedOutbox(outbox: Collection<OutboxEntry, string>): Pro
       draft.lastErrorCode = null;
       draft.retryable = null;
     }).isPersisted.promise;
+    requeued++;
   }
 
-  return synced.length;
+  return requeued;
 }
 
 function isLocalOrigin(
@@ -302,7 +398,6 @@ function isLocalOrigin(
   outbox: Collection<OutboxEntry, string>,
   clientId: string,
 ): boolean {
-  // clientId keeps origin detection working after the outbox has been pruned.
   return outbox.has(event.eventId) || event.clientId === clientId;
 }
 

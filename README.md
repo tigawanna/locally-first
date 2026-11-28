@@ -1,6 +1,7 @@
 # locally-first
 
-A collection of typescriptlocal-first tools including event sourced approach using tanstack db and drizzle
+A collection of TypeScript local-first tools, including an event-sourced approach
+using TanStack DB and Drizzle.
 
 ## Packages
 
@@ -12,13 +13,49 @@ A collection of typescriptlocal-first tools including event sourced approach usi
 
 ## Apps
 
-| App                         | Description                                                  |
-| --------------------------- | ------------------------------------------------------------ |
-| [`example`](./apps/example) | TanStack Start demo: todos, outbox/inbox UI, server sync API |
+| App                             | Description                                                  |
+| ------------------------------- | ------------------------------------------------------------ |
+| [`example`](./apps/example)     | TanStack Start demo: notes, outbox/inbox UI, server sync API |
+| [`realworld`](./apps/realworld) | TanStack Start reference consumer                            |
 
-Call `ensureDb()` once when your app mounts, then use `db.collections.*` and `db.sync()` as normal.
+## Event-sourced collection quick start
 
-Full guide: [packages/event-sourced-collection/README.md](./packages/event-sourced-collection/README.md)
+```typescript
+import { createBrowserEventSourcedDB } from "event-sourced-collection/browser";
+import { createHttpTransport, defineCollections } from "event-sourced-collection";
+
+const collections = defineCollections({
+  todos: { getKey: (todo: { id: string; title: string }) => todo.id },
+});
+
+const { ensureDb, db } = createBrowserEventSourcedDB({
+  databaseName: "my-app.sqlite",
+  collections,
+  sync: createHttpTransport({
+    push: "/api/sync/events",
+    pull: "/api/sync/events",
+  }),
+  modules: async () => {
+    const { createCollection } = await import("@tanstack/react-db");
+    const platform = await import("@tanstack/browser-db-sqlite-persistence");
+    return { ...platform, createCollection };
+  },
+});
+
+const database = await ensureDb();
+const autoSync = database.startAutoSync({ intervalMs: 60_000 });
+
+// Read/write through database.collections.todos or the db proxy after ensureDb().
+// Call autoSync.stop() during teardown.
+```
+
+The default client identity and sync preference are persisted by the engine. Use
+`await database.setSyncEnabled(enabled)`, `subscribeSyncEnabled`, or
+`useDbSyncEnabled` instead of mirroring the preference into app settings. Server
+auth, tenant policy, retention, and conflict-resolution UI remain userland.
+
+Full guide:
+[packages/event-sourced-collection/README.md](./packages/event-sourced-collection/README.md).
 
 ## Scripts
 

@@ -3,11 +3,18 @@ export {
   SyncBatchLimitError,
   UnsyncedChangesError,
 } from "./core/create-event-sourced-db";
-export { createEventSourcedDBHandle, resolveModules } from "./core/create-event-sourced-db-handle";
+export { createEventSourcedDBHandle } from "./core/create-event-sourced-db-handle";
+/** @deprecated Import from `event-sourced-collection/utils`. */
+export { resolveModules } from "./core/create-event-sourced-db-handle";
+/** @deprecated Import from `event-sourced-collection/utils`. */
 export { createLazySingleton } from "./core/lazy-singleton";
+export { defineCollections } from "./core/define-collections";
 export { createHttpTransport, SyncPushError, SyncPullError } from "./core/sync";
+/** @deprecated Import from `event-sourced-collection/presets`. */
 export { SYNC_PUSH_PRESETS, resolvePushLimits } from "./core/sync-presets";
+/** @deprecated Import from `event-sourced-collection/testing`. */
 export { createMockSyncBackend } from "./testing/mock-sync-backend";
+/** @deprecated Import from `event-sourced-collection/locks`. */
 export { createWebLocksSyncLock, supportsWebLocks } from "./platforms/web-locks";
 export { generateEventId } from "./utils/uuid";
 export { createEventSourcedLogger } from "./utils/logger";
@@ -18,7 +25,7 @@ export type {
   ModulesInput,
 } from "./core/create-event-sourced-db-handle";
 export type { LazySingleton, LazySingletonOptions } from "./core/lazy-singleton";
-export { BackendMismatchError } from "./internal/pull";
+export { BackendMismatchError, PullPageLimitError } from "./internal/pull";
 export type {
   MockRejectFn,
   MockRejection,
@@ -27,6 +34,8 @@ export type {
 } from "./testing/mock-sync-backend";
 
 export type {
+  AutoSyncController,
+  AutoSyncOptions,
   BackendMismatchPolicy,
   CollectionDef,
   CollectionIndexConstructor,
@@ -69,6 +78,7 @@ export type {
   SyncMetaEntry,
   SQLiteDriver,
   SyncPhase,
+  SyncOptions,
   SyncBatchOptions,
   SyncPushLimits,
   SyncPushPreset,

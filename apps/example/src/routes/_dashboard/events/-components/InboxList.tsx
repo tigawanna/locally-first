@@ -50,7 +50,7 @@ export function InboxList() {
       return;
     }
     if (!hasNextPage || isFetchingNextPage) return;
-    fetchNextPage();
+    void fetchNextPage();
     setPageIndex(safePageIndex + 1);
   }
 

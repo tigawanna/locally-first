@@ -1,36 +1,41 @@
 # Config options usage guide
 
-This package has a lot of knobs. Most apps only need `collections`, `sync`, and
-`load` (browser) / `database` (React Native). The rest exist for edge cases that
-are hard to guess from the type alone — schema evolution, concurrent edits,
-server resets, and flaky networks.
+Most apps only need `collections`, `sync`, and `modules`. Browser, Node, and React
+Native helpers all use `modules` (an object or an object/async callback), never
+`load`. The remaining options tune schema evolution, concurrent edits, server
+resets, batching, and flaky networks.
 
-Hover any option in your editor for a short JSDoc summary. This page goes
-deeper: **what it does**, **when to use it**, **when to leave it alone**, and
-**copy-paste examples**.
+Hover any option in your editor for its JSDoc summary. This page explains **what it
+does**, **when to use it**, **when to leave it alone**, and **copy-paste examples**.
 
-Design internals (push/pull pipeline, lock election, dead-letter reasons): see
-[ARCHITECTURE.md](../ARCHITECTURE.md). Quick start: [README.md](../README.md).
+Design internals: [ARCHITECTURE.md](../ARCHITECTURE.md). Quick start:
+[README.md](../README.md).
 
 ---
 
 ## Mental model
 
-Every local `insert` / `update` / `delete` appends an **outbox** event. With
-`compactOnWrite` (the default), a later update replaces the unsynced chain for
-that row with one event instead of appending another partial update. Sync
-**pushes** due outbox events, **pulls** server events into the **inbox**, then
-**replays** the inbox into your collections. Options below tune that loop —
-they do not change how you read/write collections day to day.
+Every local `insert` / `update` / `delete` appends a durable **prepared outbox**
+event. Prepared rows are not pushed until the matching domain mutation commits or
+startup recovery confirms the materialized row state. A hidden `outboxjournal`
+collection records outbox-chain replacements so an interrupted write can be
+finished or rolled back safely.
+
+With `compactOnWrite` (the default), a later update replaces the unsynced chain for
+that row with one event carrying the **full latest row**, not a delta. Sync pushes
+due outbox events, pulls server events into the **inbox**, and replays them into
+collections. Per-row watermarks are always maintained so replay is idempotent and
+same-row concurrent edits converge on server order.
 
 ```ts
 const { ensureDb, db } = createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
-  collections: {/* … */},
-  sync: { pushEvents, pullEvents },
-  // everything else is optional and has a safe default
-  load: async () => {
-    /* dynamic imports */
+  collections: appCollections,
+  sync: createHttpTransport({ push: "/api/sync/events", pull: "/api/sync/events" }),
+  modules: async () => {
+    const { createCollection } = await import("@tanstack/react-db");
+    const platform = await import("@tanstack/browser-db-sqlite-persistence");
+    return { ...platform, createCollection };
   },
 });
 ```
@@ -39,25 +44,73 @@ const { ensureDb, db } = createBrowserEventSourcedDB({
 
 ## `syncEnabled`
 
-**Default:** `true`
+**Default for a new database:** `true`
 
-Initial gate for push/pull. Call `db.setSyncEnabled(false)` at runtime to pause
-sync without tearing down the DB (mutations still queue in the outbox).
+The engine-owned preference gates push/pull without tearing down the DB. Mutations
+still queue locally. The value is persisted in `syncmeta`; after the first run,
+omitting `syncEnabled` reuses the stored preference. Passing an explicit value
+overrides it, which is useful for authentication or tenant gates.
 
-**Use when:** you want a Settings toggle (“sync in background”). Persist the
-preference in a settings collection and mirror it on startup.
+`setSyncEnabled` is **async and durable**. Await it before reporting success.
+`subscribeSyncEnabled` emits the current value immediately and then every change.
 
-**Skip when:** sync should always run; leave the default.
+**Use when:** users can pause background sync.
+
+**Skip when:** sync should always run; leave the default and do not write a
+settings row just to mirror this preference.
 
 ```ts
-createBrowserEventSourcedDB({
-  // …
-  syncEnabled: true, // initial only
+const database = await ensureDb();
+await database.setSyncEnabled(false);
+
+const unsubscribe = database.subscribeSyncEnabled((enabled) => {
+  console.info("sync enabled", enabled);
 });
 
-// later, from Settings UI:
-db.setSyncEnabled(false);
+// React:
+const syncEnabled = useDbSyncEnabled(database);
 ```
+
+Prefer `db.startAutoSync()` over a settings-gated polling hook. It observes the
+same engine preference automatically.
+
+---
+
+## `startAutoSync(options?)`
+
+Starts framework-neutral sync scheduling and returns `{ stop, syncNow }`.
+
+| Option         | Default | Meaning                                                          |
+| -------------- | ------- | ---------------------------------------------------------------- |
+| `intervalMs`   | `0`     | Periodic fallback; omit for event/connectivity-driven sync only. |
+| `debounceMs`   | `250`   | Coalesces outbox changes into one run.                           |
+| `onPending`    | `true`  | Schedules sync when pending outbox rows change.                  |
+| `isOnline`     | online  | Platform-neutral connectivity check.                             |
+| `retryDelayMs` | `5000`  | Delay before retrying a failed automatic run.                    |
+| `onError`      | none    | Observes results containing errors.                              |
+| `signal`       | none    | Stops the controller and aborts its current sync.                |
+
+The controller schedules an initial run, responds to browser reconnect/foreground
+events, and respects the durable `syncEnabled` preference. Re-enabling sync schedules
+an immediate run. `stop()` removes listeners/timers and aborts the current run.
+`syncNow()` coalesces with an in-flight or scheduled run.
+
+```ts
+const autoSync = database.startAutoSync({
+  intervalMs: 60_000,
+  debounceMs: 250,
+  isOnline: () => navigator.onLine,
+  onError: (result) => console.warn(result.errors),
+});
+
+// Later:
+await autoSync.syncNow();
+autoSync.stop();
+```
+
+Authentication, tenant selection, server authorization, retention policy, and
+conflict-resolution UI remain application concerns. Reapply app gates through
+`setSyncEnabled` or by closing/recreating the DB when identity changes.
 
 ---
 
@@ -65,19 +118,19 @@ db.setSyncEnabled(false);
 
 **Defaults:** `eventSchemaVersion: 1`, no upcaster
 
-Every outbound event is stamped with `eventSchemaVersion`. On replay, if an
-event’s version does not match what your code expects, call `upcastEvent` to
-rewrite the payload — or return `null` to skip applying it (still recorded).
+Every outbound event is stamped with `eventSchemaVersion`. On replay, an event with
+a different version is passed through `upcastEvent`, if provided. Return a rewritten
+event, or `null` to record it as skipped without applying it.
 
-**Do use when:** you ship a breaking row-shape change (rename a field, change
-enums) and old devices / old server events still exist.
+**Use when:** you ship a breaking row-shape change and old devices or server events
+still exist.
 
-**Don’t bump casually:** leaving it at `1` forever is fine until the first
-breaking change. Bumping without an upcaster will skip or fail those events
-depending on your handling.
+**Do not bump casually:** leaving it at `1` is fine until the first breaking change.
+Without an upcaster, older events are applied as-is with a warning and newer events
+are refused according to `unknownEventHandling`.
 
-Not the same as `schemaVersion` — that is the **local SQLite** persisted-
-collection version, not the wire event version.
+Not the same as `schemaVersion` — that is the **local SQLite** persisted-collection
+version, not the wire event version.
 
 ```ts
 createBrowserEventSourcedDB({
@@ -87,7 +140,7 @@ createBrowserEventSourcedDB({
     if (event.collectionId !== "todos") return event;
     if (event.schemaVersion >= 2) return event;
 
-    // v1 stored `done: boolean`; v2 uses `status`
+    // v1 stored `done: boolean`; v2 uses `status`.
     const payload = { ...event.payload };
     if ("done" in payload) {
       payload.status = payload.done ? "complete" : "pending";
@@ -98,34 +151,39 @@ createBrowserEventSourcedDB({
 });
 ```
 
-Return `null` only when the event is intentionally obsolete:
-
-```ts
-upcastEvent: (event) => {
-  if (event.collectionId === "legacyNotes") return null; // skip forever
-  return event;
-},
-```
-
 ---
 
 ## `pullOverlap`
 
 **Default:** `0`
 
-On each sync, pull starts at `max(0, pullCursor - pullOverlap)` instead of the
-exact cursor. Replay is idempotent (by `eventId`), so duplicates are cheap.
+Each pull starts at `max(0, pullCursor - pullOverlap)`. Replay is idempotent by
+inbox event ID and row watermark, so duplicates are cheap.
 
-**Use when:** your server can assign `global_seq` before the row is visible to
-readers (classic Postgres `BIGSERIAL` race). A small value like `5` is
-belt-and-suspenders even if you also fix the server (`BEGIN IMMEDIATE`, etc.).
+**Use when:** the server can assign `global_seq` before a row is visible to readers
+(the Postgres `BIGSERIAL` race). A small value such as `5` is belt-and-suspenders if
+you also fix the server with an advisory lock or visibility ceiling.
 
-**Leave at 0 when:** sequences are assigned under a transaction that makes
-commits visible in order (many embedded / libsql setups). Extra overlap only
-adds redundant pull traffic.
+**Leave at 0 when:** sequence assignment and commit visibility are already ordered.
+Overlap narrows the race window; it does not replace correct server sequencing.
 
 ```ts
 pullOverlap: 5,
+```
+
+---
+
+## `maxPullPages`
+
+**Default:** `1000`
+
+Caps advancing pages fetched by one pull. A server that keeps returning
+`hasMore: true` with a moving cursor eventually reports exported
+`PullPageLimitError` instead of looping forever. Completed pages keep their
+progress.
+
+```ts
+maxPullPages: 1000,
 ```
 
 ---
@@ -134,29 +192,83 @@ pullOverlap: 5,
 
 **Default:** `false`
 
-When on, the client maintains a `rowversions` index and stamps `baseVersion` on
-outgoing events. A server that checks `baseVersion` can reject stale writes with
-code `CONFLICT` (non-retryable → dead-letter). After a CONFLICT, the client
-restores `rowversions` to the pre-attempt `baseVersion` so the rejected event id
-does not poison later writes.
+Row watermarks are always maintained, independently of this option. The mutation
+hook always captures the current row version locally as `baseVersion` for recovery.
+`conflictDetection` controls only whether push sends that value or sends `null`.
 
-**Turn on when:** the same row can be edited on two devices before either syncs
-and you want last-writer-wins to be explicit (server rejects the loser).
+When enabled, servers **SHOULD** compare `baseVersion` with the row's current server
+head and reject stale writes with `code: "CONFLICT"` and `retryable: false`. The
+client moves that event to `deadletter` with `reason: "conflict"`. If it is still the
+row head, the previous watermark is restored; a newer local mutation is not
+clobbered.
 
-**Leave off when:** single-device edits, or conflicts are rare and “last sync
-wins” is acceptable. It costs an extra write on every mutation and every replay.
+**Turn on when:** multiple devices can edit the same row before syncing and the
+server should reject stale writes rather than apply last write wins.
+
+**Leave off when:** the server intentionally accepts last write wins. Same-row
+replicas still converge because watermarks and replay do not depend on this flag.
 
 ```ts
 conflictDetection: true,
 ```
 
-Server side (sketch): reject if the stored version ≠ `baseVersion`, respond with
-`{ failures: [{ eventId, retryable: false, code: "CONFLICT" }] }`.
+Server-side sketch:
 
-**Seeding tip:** `ensureDb()` / `createEventSourcedDB` preloads user collections
-before it returns. Seed helpers (e.g. insert a default settings row when missing)
-must run **after** that so `get()` sees rows already on disk — otherwise you
-re-insert and CONFLICT against the server on every load.
+```ts
+if (event.baseVersion && currentHead !== event.baseVersion) {
+  return {
+    eventId: event.eventId,
+    message: "Row changed since this edit",
+    code: "CONFLICT",
+    retryable: false,
+  };
+}
+```
+
+Conflict resolution is userland: show both versions, let the user reapply on top of
+the current row, or discard. The package does not merge fields or automatically
+rebase. See [sync.md](./sync.md) for the server contract.
+
+---
+
+## `compactOnWrite`
+
+**Default:** `true`
+
+An update folds the unsynced insert/update tail for that row into one event with
+`compaction: true` and `compactedAt`. The replacement carries the full latest row;
+it is not a delta patch. Synced events are untouched, and a fold never rewrites a
+row whose push is in flight.
+
+The hidden `outboxjournal` records the replacement before the chain is swapped.
+Prepared outbox writes plus startup recovery close the crash window between the
+outbox append and the domain-state write.
+
+**Set `false` when:** the server must receive every intermediate edit. Call
+`db.compact()` later to fold eligible chains explicitly.
+
+```ts
+compactOnWrite: (false, await database.compact());
+```
+
+This option is forwarded by the browser, Node, and React Native helpers.
+
+---
+
+## `sendPrevious`
+
+**Default:** `false`
+
+The local outbox always stores the pre-image for updates/deletes. By default push
+omits it. Set `sendPrevious: true` only when the server uses that pre-image, for
+example in a userland history/diff UI. Sync, replay, and compaction do not read it.
+
+```ts
+sendPrevious: true,
+```
+
+This option is forwarded by every platform helper. If your server does not need
+pre-images, omit the `previous` column or ignore incoming values.
 
 ---
 
@@ -164,10 +276,10 @@ re-insert and CONFLICT against the server on every load.
 
 **Defaults:** `maxAttempts: 8`, `baseDelayMs: 1000`, `maxDelayMs: 5 minutes`
 
-Applies only to **retryable** push failures. Each attempt doubles the delay
-from `baseDelayMs` up to `maxDelayMs`. Non-retryable rejections (and exhausted
-attempts) move the event to `deadletter` and remove it from the outbox — it will
-**not** be pushed again until you call `retryDeadLetter`.
+Applies to **retryable** push failures. Each attempt doubles the delay from
+`baseDelayMs` up to `maxDelayMs`. Non-retryable rejections (including `CONFLICT`)
+and exhausted attempts move the event to `deadletter` and remove it from the
+outbox. The same attempt budget bounds inbound replay failures.
 
 **Tune when:**
 
@@ -175,8 +287,10 @@ attempts) move the event to `deadletter` and remove it from the outbox — it wi
 - You want faster failure surfacing in UI → lower `maxAttempts`.
 - Server rate-limits → raise `baseDelayMs`.
 
-**Don’t expect this to fix permanent errors:** schema mismatches and `CONFLICT`
-should be `retryable: false` on the server so they dead-letter immediately.
+Network/transport errors do not spend this budget: the server never saw the request,
+so the event is retried after backoff with its attempt count unchanged. Only actual
+server responses consume attempts. `startAutoSync({ isOnline })` can still avoid
+deliberate offline calls.
 
 ```ts
 retry: {
@@ -189,34 +303,62 @@ retry: {
 Recover later:
 
 ```ts
-// Outbound: pushes directly to the sync transport (does not requeue the outbox).
-// Inbound: requeues into the inbox and replays immediately.
-await db.retryDeadLetter(); // all successfully cleared
-await db.retryDeadLetter(eventId); // one
-await db.discardDeadLetter(eventId); // drop without pushing
+// Outbound: pushes current entries directly; inbound: requeues and replays.
+await db.retryDeadLetter();
+await db.retryDeadLetter(eventId);
+await db.discardDeadLetter(eventId);
 ```
 
-If the direct push still fails, the event stays in `deadletter` (message /
-attemptCount updated) — it is not put back on the automatic sync path.
+If a direct outbound retry still fails, the event stays in `deadletter`; it is not
+put back on the automatic outbox path.
+
 ---
 
 ## `pushBatchSize`
 
-**Default:** `100`
+**Default:** `20`, clamped to `1–100`
 
-Caps how many outbox events go in one push request. Events that share a `txId`
-(one TanStack DB transaction) **stay together** even if that exceeds the cap —
-a transaction is never split across HTTP calls.
+Caps how many outbox events go in one push request. Events sharing a `txId` stay
+together even when that exceeds the cap, because the server must commit each client
+transaction atomically.
 
-**Raise when:** you often create large bulk imports and want fewer round trips
-(watch request body size / gateway limits).
+**Raise when:** bulk imports need fewer round trips and the server/gateway accepts
+larger bodies.
 
-**Lower when:** the server or proxies choke on large payloads, or you want
-finer-grained progress / failure isolation.
+**Lower when:** you want finer-grained progress or failure isolation.
 
 ```ts
-pushBatchSize: 100,
+pushBatchSize: 20,
 ```
+
+---
+
+## `maxPushBytes` + `syncPreset`
+
+**Default:** no byte cap (`maxPushBytes: null`)
+
+`maxPushBytes` caps the JSON body of a normal batch. A batch closes before it would
+exceed the cap. A single event or indivisible transaction larger than the cap is
+dead-lettered with `PAYLOAD_TOO_LARGE` instead of being sent. If the server still
+returns HTTP 413, the client halves the batch and retries down to single events.
+
+`syncPreset` supplies starting limits for common hosts:
+
+| Preset       | `pushBatchSize` | `maxPushBytes` |
+| ------------ | --------------- | -------------- |
+| `default`    | `20`            | `null`         |
+| `serverless` | `25`            | `4_000_000`    |
+| `vercel`     | `10`            | `3_500_000`    |
+
+Explicit values override the preset. Read or change the resolved limits at runtime:
+
+```ts
+db.getPushLimits();
+db.setPushLimits({ pushBatchSize: 10, maxPushBytes: 1_000_000 });
+db.setPushLimits({ maxPushBytes: null }); // remove the byte cap
+```
+
+Import presets from `event-sourced-collection/presets` in new code.
 
 ---
 
@@ -224,18 +366,14 @@ pushBatchSize: 100,
 
 **Default:** unset (every sync may push)
 
-Holds the **push** until either `minEvents` unpushed outbox rows are waiting, or
-`delayMinutes` have passed since the last successful push. Pull still runs.
-With both limits, whichever arrives first allows the push. Before the first
-successful push the delay starts at the oldest unpushed event. A failed push
-does not restart that clock.
+Holds the **push** until either `minEvents` unpushed outbox rows are waiting or
+`delayMinutes` have passed since the last successful push. Pull still runs. With
+both limits, whichever arrives first allows the push. A failed push does not restart
+the delay clock.
 
-`minEvents` counts outbox rows. With `compactOnWrite` (the default), repeated
-edits of one row stay one event, so this follows dirty rows rather than
-keystrokes.
-
-When the push is held, `sync()` and `manualSync()` resolve with `batchHold`
-set. They do not throw.
+With `compactOnWrite`, repeated edits of one row stay one event, so `minEvents`
+follows dirty rows rather than keystrokes. A held sync resolves with `batchHold` set;
+it does not throw.
 
 ```ts
 syncBatch: { minEvents: 20, delayMinutes: 10 },
@@ -247,24 +385,26 @@ syncBatch: { minEvents: 20, delayMinutes: 10 },
 
 **Default:** `"resetCursor"`
 
-The server should return a stable `backendId` on pull. If it changes (DB wiped,
-restored from blank, pointed at a new store), the client’s pull cursor is
-meaningless.
+The server should return a stable `backendId` on pull. If it changes, the old pull
+cursor and materialized replica no longer describe the replacement store.
 
-| Policy          | Behavior                                          | When                                                             |
-| --------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
-| `"resetCursor"` | Clear inbox, pull from 0, requeue retained outbox | **Default.** Safest recovery for demo / single-tenant resets.    |
-| `"fail"`        | Error out; leave cursor alone                     | You want an operator to intervene before re-uploading.           |
-| `"ignore"`      | Keep old cursor                                   | Almost never — usually means you silently stop receiving events. |
+| Policy          | Behavior                                                                                       | When                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `"resetCursor"` | Authoritative local replica rebuild, then pull from zero and re-upload retained outbox history | **Default.** Safest recovery for a wiped/recreated backend.      |
+| `"fail"`        | Surface `BackendMismatchError`; leave local state alone                                        | An operator must intervene before accepting the new backend.     |
+| `"ignore"`      | Keep the old cursor and replica                                                                | Almost never; the client will usually stop receiving new events. |
+
+The reset clears synced user rows, inbox rows, and row watermarks without authoring
+delete events. It issues a new client ID so this device's own history can replay,
+requeues retained outbox events, clears their old `baseVersion`, resets the cursor,
+and records the new backend identity as the commit marker. `localOnly` collections
+are preserved. Events already removed by `pruneSyncedEvents` cannot be recovered.
 
 ```ts
 backendMismatch: "resetCursor",
 ```
 
-Listen with `hooks.onBackendMismatch` if you need a toast or analytics ping.
-
-**Caveat:** events already removed by `pruneSyncedEvents` cannot be re-uploaded
-after a reset. Don’t prune aggressively if you expect backend recreations.
+Listen with `hooks.onBackendMismatch` for a toast or analytics event.
 
 ---
 
@@ -272,11 +412,9 @@ after a reset. Don’t prune aggressively if you expect backend recreations.
 
 **Default:** none
 
-Optional observers around the lifecycle. They are **fire-and-forget**: a
-throwing hook is logged and swallowed so it cannot break sync. Do not mutate
-arguments.
-
-Common uses: toasts, logging, metrics, wiring UI to dead-letters.
+Optional fire-and-forget observers around the lifecycle. A throwing hook is logged
+and swallowed so it cannot break sync. Do not mutate arguments or use hooks for
+authorization, retention, or conflict-resolution control flow.
 
 ```ts
 const hooks: EventSourcedHooks = {
@@ -298,45 +436,36 @@ const hooks: EventSourcedHooks = {
     console.error(`[sync] ${phase} failed`, error);
   },
 };
-
-createBrowserEventSourcedDB({
-  // …
-  hooks,
-});
 ```
 
-Full list: `onReady`, `onMutation`, `onSyncStart`, `onSyncComplete`,
-`onSyncError`, `onEventPushed`, `onEventApplied`, `onEventSkipped`,
-`onDeadLetter`, `onBackendMismatch`.
+Full list: `onReady`, `onMutation`, `onSyncStart`, `onSyncComplete`, `onSyncError`,
+`onEventPushed`, `onEventApplied`, `onEventSkipped`, `onDeadLetter`,
+`onBackendMismatch`.
 
 ---
 
 ## `clientId`
 
-**Default:** generated once and stored in `syncmeta`
+**Default:** generated once and persisted in `syncmeta`
 
-Stamped on every outbound event. Used to attribute writes and to skip
-re-applying this device’s own events when they come back on pull.
+The default is already stable across reloads and scoped to the database file. It is
+stamped on outbound events and used to recognize this device's echoes after outbox
+pruning. Do not add manual `localStorage` identity setup for normal apps.
 
-**Pass your own only if** it is stable across reloads (e.g. `localStorage`). A
-new random id every boot makes the client treat its own history as remote.
+Pass your own only when you intentionally need a different stable identity. For
+example, cloned SQLite files should receive distinct client IDs so each clone does
+not treat the other's events as its own.
 
 ```ts
-function getPersistedClientId(): string {
-  const key = "my-app-client-id";
-  let id = localStorage.getItem(key);
-  if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem(key, id);
-  }
-  return id;
-}
-
+// Intentional clone identity, supplied by your app's provisioning step:
 createBrowserEventSourcedDB({
   // …
-  clientId: getPersistedClientId(),
+  clientId: cloneIdentity,
 });
 ```
+
+`resetLocalReplica()` and a backend-mismatch rebuild issue a fresh client ID
+automatically.
 
 ---
 
@@ -344,47 +473,55 @@ createBrowserEventSourcedDB({
 
 **Default:** `"skip"`
 
-If the server sends an event for a collection this client does not register
-(older app build, newer server), `"skip"` keeps sync moving; `"fail"` halts the
-pull so the event retries next time (useful while you roll out a new
-collection).
+If the server sends an event for a collection this client does not register,
+`"skip"` records it in the inbox as resolved with a `skipReason` and keeps draining
+later events. `"fail"` halts the pull so the event retries next time.
 
 ```ts
 unknownEventHandling: "skip",
 ```
 
+Use `"fail"` when you would rather stall than diverge during a staged rollout.
+
 ---
 
-## `schemaVersion` (persistence) vs indexes on collections
+## `schemaVersion` and collection indexes
 
-`schemaVersion` on the DB config (or per `CollectionDef`) is the **local**
-persisted-collection version passed through to TanStack persistence — not the
-wire event version.
+`schemaVersion` is the **local persisted-collection** version, not the wire event
+version. Each collection can override the database default.
+
+Indexes are opt-in. `indexType` defaults to `BasicIndex`, so most definitions only
+need `select` and an optional `name`.
 
 ```ts
-collections: {
+collections: defineCollections({
   todos: {
-    getKey: (t) => t.id,
-    schemaVersion: 1, // optional override of the DB default
+    getKey: (todo) => todo.id,
+    schemaVersion: 1,
     indexes: [
-      { select: (t) => t.userId, name: "by-user" },
+      { select: (todo: Todo) => todo.userId, name: "by-user" },
+      { select: (todo: Todo) => todo.status, name: "by-status" },
     ],
   },
-},
+});
 ```
+
+Use `defineCollections` to avoid declaring the same map once for `AppDb` and again
+for the runtime registry.
 
 ---
 
 ## Browser-only: `lock` / `databaseName`
 
-`createBrowserEventSourcedDB` defaults to a **Web Locks** sync lock so only one
-tab pushes/pulls at a time (`lockName` defaults to `databaseName`).
+`createBrowserEventSourcedDB` defaults to a **Web Locks** sync lock so only one tab
+pushes/pulls at a time (`lockName` defaults to `databaseName`). Other contexts
+return `{ deferred: true }` immediately rather than queueing duplicate work.
 
 ```ts
-// default — one tab syncs
+// Default: one tab syncs.
 createBrowserEventSourcedDB({ databaseName: "my-app.sqlite" /* … */ });
 
-// every tab syncs independently (usually worse)
+// Opt out only when independent tab syncing is intentional.
 createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
   lock: null,
@@ -392,33 +529,66 @@ createBrowserEventSourcedDB({
 });
 ```
 
+The lock serializes sync, not local writes. Standalone lock helpers are available
+from `event-sourced-collection/locks`.
+
+---
+
+## Cancelling `sync()` / `manualSync()`
+
+Both accept `{ signal }`. The signal cancels queued work, transport calls, and replay
+loops. `createHttpTransport` forwards it to `fetch`; custom transports receive it as
+their optional second argument and must forward it to their own I/O.
+
+```ts
+const controller = new AbortController();
+const syncing = database.sync({ signal: controller.signal });
+controller.abort();
+await syncing;
+```
+
 ---
 
 ## Suggested starting config
 
-Sensible defaults for a multi-device app with a Postgres- or SQLite-backed API:
-
 ```ts
-createBrowserEventSourcedDB({
+const collections = defineCollections({
+  users: { getKey: (user: User) => user.id },
+  todos: { getKey: (todo: Todo) => todo.id },
+  settings: { getKey: (settings: AppSettings) => settings.id },
+});
+
+const { ensureDb, db } = createBrowserEventSourcedDB({
   databaseName: "my-app.sqlite",
-  collections: { users, todos, settings },
-  sync: { pushEvents, pullEvents },
-  syncEnabled: true,
+  collections,
+  sync: createHttpTransport({
+    push: "/api/sync/events",
+    pull: "/api/sync/events",
+    headers: () => ({ Authorization: `Bearer ${getAccessToken()}` }),
+  }),
+  // Omit syncEnabled to reuse the durable engine preference.
   eventSchemaVersion: 1,
-  pullOverlap: 5, // cheap insurance; drop to 0 if you own sequence assignment
-  conflictDetection: true, // if the server checks baseVersion
+  pullOverlap: 5,
+  maxPullPages: 1000,
+  conflictDetection: true, // only if the server checks baseVersion
   retry: { maxAttempts: 8, baseDelayMs: 1_000, maxDelayMs: 5 * 60_000 },
-  pushBatchSize: 100,
+  pushBatchSize: 20,
+  maxPushBytes: 1_000_000,
   backendMismatch: "resetCursor",
   hooks: {
     onSyncError: ({ phase, error }) => console.error(phase, error),
-    onDeadLetter: (e) => console.warn("dead letter", e.eventId, e.reason),
+    onDeadLetter: (event) => console.warn("dead letter", event.eventId, event.reason),
   },
-  load: async () => {
-    /* dynamic imports of createCollection + browser SQLite modules */
+  modules: async () => {
+    const { createCollection } = await import("@tanstack/react-db");
+    const platform = await import("@tanstack/browser-db-sqlite-persistence");
+    return { ...platform, createCollection };
   },
 });
+
+const database = await ensureDb();
+const autoSync = database.startAutoSync({ intervalMs: 60_000 });
 ```
 
-Omit anything you are happy with at its default — the type is intentionally
-optional-heavy so you only opt into the messy ones when you need them.
+Omit anything you are happy with at its default. Server/auth/tenant policy,
+retention/compaction jobs, and conflict-resolution UI stay in your application.

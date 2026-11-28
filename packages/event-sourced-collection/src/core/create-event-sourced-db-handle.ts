@@ -1,6 +1,11 @@
 import { createEventSourcedDB } from "./create-event-sourced-db";
 import { createLazySingleton } from "./lazy-singleton";
-import type { EventSourcedDB, EventSourcedDBConfig } from "./types";
+import type {
+  EventSourcedDB,
+  EventSourcedDBConfig,
+  EventSourcedSharedOptions,
+  SyncLock,
+} from "./types";
 
 type CollectionDefConstraint = {
   getKey: (state: never) => string | number;
@@ -122,6 +127,35 @@ export function createEventSourcedDBHandle<
     ensureDb: singleton.ensure,
     db: singleton.proxy,
     close,
+  };
+}
+
+/** Single forwarding point for options shared by every platform helper. */
+export function sharedDbOptions(
+  config: Omit<EventSourcedSharedOptions, "lock"> & { lock?: SyncLock | null },
+): EventSourcedSharedOptions {
+  return {
+    sync: config.sync,
+    syncEnabled: config.syncEnabled,
+    schemaVersion: config.schemaVersion,
+    debug: config.debug,
+    clientId: config.clientId,
+    unknownEventHandling: config.unknownEventHandling,
+    pullOverlap: config.pullOverlap,
+    maxPullPages: config.maxPullPages,
+    recordLocalEchoes: config.recordLocalEchoes,
+    compactOnWrite: config.compactOnWrite,
+    sendPrevious: config.sendPrevious,
+    eventSchemaVersion: config.eventSchemaVersion,
+    upcastEvent: config.upcastEvent,
+    retry: config.retry,
+    pushBatchSize: config.pushBatchSize,
+    syncBatch: config.syncBatch,
+    maxPushBytes: config.maxPushBytes,
+    syncPreset: config.syncPreset,
+    backendMismatch: config.backendMismatch,
+    conflictDetection: config.conflictDetection,
+    hooks: config.hooks,
   };
 }
 

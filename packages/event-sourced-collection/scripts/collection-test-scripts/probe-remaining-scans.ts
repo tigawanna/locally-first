@@ -8,7 +8,7 @@
  * readPullCursor. queryOnce copied every row for delete-all (~2.8MB) and for
  * compact()'s key walk (~171KB). Leave those five on the map.
  */
-import { and, BasicIndex, count, createCollection, eq, max, queryOnce } from "@tanstack/db";
+import { and, count, createCollection, eq, max, queryOnce } from "@tanstack/db";
 import {
   createNodeSQLitePersistence,
   persistedCollectionOptions,
@@ -109,15 +109,6 @@ try {
   for (let index = 0; index < INBOX_ROWS; index++) {
     await db.collections.inbox.insert(inboxRow(index)).isPersisted.promise;
   }
-
-  db.collections.outbox.createIndex((row) => row.localSeq, {
-    name: "by-local-seq",
-    indexType: BasicIndex,
-  });
-  db.collections.inbox.createIndex((row) => row.globalSeq, {
-    name: "by-global-seq",
-    indexType: BasicIndex,
-  });
 
   const loopSeq = await time("nextLocalSeq loop", () => nextLocalSeq(db.collections.outbox));
   const seqRows = await time("nextLocalSeq query", () =>

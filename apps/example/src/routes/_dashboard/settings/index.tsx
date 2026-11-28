@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useSyncEnabled } from "event-sourced-collection/react";
+import { useDbSyncEnabled } from "event-sourced-collection/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -7,8 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { APP_SETTINGS_ID, setSyncEnabled } from "@/data-access-layer/app-settings";
-import { db, ensureDb } from "@/data-access-layer/collections";
+import { db } from "@/data-access-layer/collections";
 
 export const Route = createFileRoute("/_dashboard/settings/")({
   component: SettingsPage,
@@ -16,18 +15,19 @@ export const Route = createFileRoute("/_dashboard/settings/")({
 });
 
 function SettingsPage() {
-  const syncEnabled = useSyncEnabled({
-    settingsId: APP_SETTINGS_ID,
-    ensureDb,
-  });
+  const syncEnabled = useDbSyncEnabled(db);
   const [saving, setSaving] = useState(false);
   const [pruning, setPruning] = useState(false);
 
-  const handleSyncToggle = (checked: boolean) => {
+  const handleSyncToggle = async (checked: boolean) => {
     setSaving(true);
-    void setSyncEnabled(checked).finally(() => {
+    try {
+      await db.setSyncEnabled(checked);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not update sync preference");
+    } finally {
       setSaving(false);
-    });
+    }
   };
 
   const handlePrune = () => {
@@ -66,7 +66,7 @@ function SettingsPage() {
             id="sync-enabled"
             checked={syncEnabled}
             disabled={saving}
-            onCheckedChange={handleSyncToggle}
+            onCheckedChange={(checked) => void handleSyncToggle(checked)}
           />
         </div>
 

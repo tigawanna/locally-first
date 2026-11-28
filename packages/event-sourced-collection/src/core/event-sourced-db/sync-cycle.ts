@@ -1,8 +1,10 @@
+import { throwIfAborted } from "../../internal/abort";
 import { pullInbox } from "../../internal/pull";
+import { recoverOutbox } from "../../internal/outbox-recovery";
 import { pushOutbox } from "../../internal/push";
 import { replayInbox } from "../../internal/replay";
 import { readPullCursor, readSyncMeta, writeSyncOutcome } from "../../internal/sync-meta";
-import type { ManualSyncResult, SyncResult, SyncStatus, SyncTrigger } from "../types";
+import type { ManualSyncResult, SyncOptions, SyncResult, SyncStatus, SyncTrigger } from "../types";
 import { emptyResult, SyncBatchLimitError, toError } from "./errors";
 import { decideSyncBatch } from "./sync-batch";
 import type { SyncRuntime } from "./runtime";
@@ -11,6 +13,7 @@ import type { SyncRuntime } from "./runtime";
 export function createSyncCycle(deps: SyncRuntime) {
   const {
     outbox,
+    journal,
     inbox,
     deadletter,
     rowversions,
@@ -18,13 +21,17 @@ export function createSyncCycle(deps: SyncRuntime) {
     transport,
     clientId,
     replayContext,
+    replayTargets,
+    syncedCollections,
     emit,
     log,
     retry,
     pullOverlap,
+    maxPullPages,
     recordLocalEchoes,
     sendPrevious,
     backendMismatch,
+    conflictDetection,
     lock,
     lockName,
     runExclusive,
@@ -36,6 +43,7 @@ export function createSyncCycle(deps: SyncRuntime) {
     setSyncing,
     notifyStatus,
     statusListeners,
+    getOutboxCounts,
   } = deps;
 
   /** Logs a sync failure, emits `onSyncError`, and returns it as an `Error`. */
@@ -67,9 +75,16 @@ export function createSyncCycle(deps: SyncRuntime) {
   }
 
   /** Pushes the outbox, pulls the inbox, and pushes again if a backend reset requeued history. */
-  async function pushPull(label: string): Promise<SyncResult> {
+  async function pushPull(label: string, options: SyncOptions = {}): Promise<SyncResult> {
+    throwIfAborted(options.signal);
     await outbox.preload();
     await inbox.preload();
+    await recoverOutbox({
+      journal,
+      outbox,
+      targets: replayTargets,
+      rowversions,
+    });
 
     const errors: Error[] = [];
     let pushed = 0;
@@ -101,6 +116,10 @@ export function createSyncCycle(deps: SyncRuntime) {
           log,
           outboxGate,
           sendPrevious,
+          sendBaseVersion: conflictDetection,
+          replayContext,
+          excludedCollectionIds: replayContext.localOnlyIds,
+          signal: options.signal,
         });
         pushed += outcome.pushed;
         deadLettered += outcome.deadLettered;
@@ -135,11 +154,15 @@ export function createSyncCycle(deps: SyncRuntime) {
           inbox,
           syncmeta,
           pull: transport.pull,
-          clientId: clientId.value,
+          clientId,
           pullOverlap,
+          maxPullPages,
           recordLocalEchoes,
           backendMismatch,
           context: replayContext,
+          syncedCollections,
+          replayTargets,
+          signal: options.signal,
         });
         pulled = outcome.pulled;
         skipped = outcome.skipped;
@@ -213,8 +236,9 @@ export function createSyncCycle(deps: SyncRuntime) {
   }
 
   /** Pushes then pulls when sync and a transport are both configured. */
-  function sync(): Promise<SyncResult> {
+  function sync(options: SyncOptions = {}): Promise<SyncResult> {
     return runExclusive(async () => {
+      throwIfAborted(options.signal);
       if (!getSyncEnabled()) {
         log.debug("sync skipped: sync disabled");
         return emptyResult();
@@ -231,7 +255,8 @@ export function createSyncCycle(deps: SyncRuntime) {
         () =>
           tracked("sync", async () => {
             log.info("sync started");
-            const result = await pushPull("sync");
+            throwIfAborted(options.signal);
+            const result = await pushPull("sync", options);
             log.info("sync finished", {
               pushed: result.pushed,
               pulled: result.pulled,
@@ -247,8 +272,9 @@ export function createSyncCycle(deps: SyncRuntime) {
   }
 
   /** Same as `sync`, then replays the inbox even when automatic sync is off. */
-  function manualSync(): Promise<ManualSyncResult> {
+  function manualSync(options: SyncOptions = {}): Promise<ManualSyncResult> {
     return runExclusive(async () => {
+      throwIfAborted(options.signal);
       await outbox.preload();
 
       return withLock<ManualSyncResult>(
@@ -258,11 +284,18 @@ export function createSyncCycle(deps: SyncRuntime) {
 
             await outbox.preload();
             await inbox.preload();
+            await recoverOutbox({
+              journal,
+              outbox,
+              targets: replayTargets,
+              rowversions,
+            });
 
             let result: SyncResult = emptyResult();
 
+            throwIfAborted(options.signal);
             if (getSyncEnabled() && transport) {
-              result = await pushPull("manual sync");
+              result = await pushPull("manual sync", options);
             } else if (!getSyncEnabled()) {
               log.debug("manual sync push/pull skipped: sync disabled");
             } else {
@@ -273,9 +306,14 @@ export function createSyncCycle(deps: SyncRuntime) {
             let replayed = 0;
 
             try {
-              const outcome = await replayInbox(inbox, replayContext);
+              throwIfAborted(options.signal);
+              const outcome = await replayInbox(inbox, replayContext, options);
               replayed = outcome.applied;
-              result = { ...result, skipped: result.skipped + outcome.skipped };
+              result = {
+                ...result,
+                skipped: result.skipped + outcome.skipped,
+                deadLettered: result.deadLettered + outcome.deadLettered,
+              };
             } catch (err) {
               errors.push(recordError("replay", "manual sync", err));
             }
@@ -298,15 +336,7 @@ export function createSyncCycle(deps: SyncRuntime) {
 
   /** Counts pending and failed outbox rows and reads the stored cursor and last error. */
   function getSyncStatus(): SyncStatus {
-    let pendingCount = 0;
-    let failedCount = 0;
-
-    for (const entry of outbox.state.values()) {
-      if (entry.sync) continue;
-      pendingCount++;
-      if (entry.syncStatus === "failed") failedCount++;
-    }
-
+    const { pending: pendingCount, failed: failedCount } = getOutboxCounts();
     const stored = readSyncMeta(syncmeta);
 
     return {

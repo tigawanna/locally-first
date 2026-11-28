@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+This release changes how mutations become durable, how replicas converge, and who
+owns background sync and the sync preference. Ordinary collection reads/writes are
+unchanged, but server authors, apps with custom settings/polling layers, and apps
+reading internal collections should review the migration notes below.
+
+### Added
+
+- `defineCollections()` for one typed collection registry shared by `AppDb` and the runtime factory.
+- `db.startAutoSync(options?)` with pending/reconnect/foreground scheduling, optional polling, coalescing, connectivity checks, retry delay, and cancellation. It replaces the common React Query polling wrapper.
+- `subscribeSyncEnabled()`, `useDbSyncEnabled()`, and `useDbManualSync()` for the durable engine-owned sync preference.
+- `{ signal }` options for `sync()` / `manualSync()`; `createHttpTransport()` and custom transports can receive the signal.
+- `maxPullPages` (default 1000) and exported `PullPageLimitError`.
+- Focused subpaths: `/testing`, `/worker`, `/presets`, `/utils`, `/locks`, and `/react/settings`.
+- `createWorkerSyncTransport()` in `/worker`, with request correlation, optional timeout, cancellation, and disposal.
+
+### Changed
+
+- **Outbox durability:** each domain transaction's outbox inserts/deletes are committed as one TanStack transaction. New events use `syncStatus: "prepared"` until startup/sync recovery confirms the domain write. A hidden reserved `outboxjournal` collection stores fold write-ahead records; it is not part of the public `db.collections` surface.
+- **Row convergence:** `rowversions` is now maintained for every synced collection as an applied-`globalSeq` watermark, not only when `conflictDetection` is enabled. Local-origin echoes are replayed when newer than the watermark instead of being skipped unconditionally.
+- **Conflict contract:** `conflictDetection` now controls only whether `baseVersion` is sent upstream. Non-null `baseVersion` values are optimistic conflict tokens; servers should reject stale writes with `CONFLICT`. Events without `baseVersion` are ordinary last-write-wins writes.
+- **Backend resets:** `backendMismatch: "resetCursor"` now clears materialized synced rows and watermarks, assigns a new client id, requeues retained non-`localOnly` history, commits the identity/cursor transition atomically, and rebuilds from the replacement backend.
+- **Retry budget:** only server responses consume attempts or dead-letter events. Network/transport outages schedule backoff with the attempt count unchanged.
+- **Platform helpers:** use `modules` instead of `load` and forward all shared options through one path, so `sendPrevious`, `compactOnWrite`, and `maxPullPages` now work consistently in browser, Node, and React Native helpers.
+- **Defaults and indexes:** `pushBatchSize` defaults to 20 (clamped to 1–100); omitting an index's `indexType` now uses `BasicIndex`.
+- **Sync preference:** `setSyncEnabled()` is async and persists the preference in `syncmeta`. An explicit `syncEnabled` config option still wins on startup; omit it to reuse the stored preference.
+- **Deprecations:** root exports of `createMockSyncBackend`, Web Locks helpers, `createLazySingleton`/`resolveModules`, and push presets still work but are deprecated in favor of focused subpaths. Settings-specific React hooks remain under `/react/settings`.
+
+### Fixed
+
+- Same-row concurrent edits converge through always-maintained row watermarks.
+- Prepared outbox writes and hidden `outboxjournal` recovery reconcile interrupted domain/outbox writes and compacted-chain replacements.
+- Folded payloads always receive fresh event ids, so another tab cannot rewrite an event whose old payload is already in flight.
+- Retryable failures cannot be overtaken by newer writes for the same row.
+- Stale outbound dead letters are discarded instead of overwriting newer state.
+- Conflict rollback no longer clobbers a newer local row-version head.
+- Network/transport outages no longer consume retry attempts or dead-letter events the server never saw.
+- `manualSync()` counts dead letters produced by post-sync inbox replay.
+
+### Consumer migration notes
+
+- **Most apps:** no change is required for normal `insert`, `update`, `delete`, and `useLiveQuery` usage.
+- **Settings/polling layers:** remove mirrored `settings.syncEnabled` writes and query-based sync polling. Call `await db.setSyncEnabled(enabled)` and `const stop = db.startAutoSync({ ... })`; call `stop()` during unmount. `setSyncEnabled()` now returns a promise, so `void` it deliberately if you do not need to await it.
+- **Sync config:** use `modules` in platform helpers. Keep `syncEnabled` undefined after the first run if the stored preference should win.
+- **Server handlers:** reject writes whose non-null `baseVersion` is stale when `conflictDetection` is enabled. Do not depend on `previous` unless the client sets `sendPrevious: true`. Do not assume clients skip their own echoes by `clientId`; replay is watermarked and order-independent.
+- **Raw outbox/inbox consumers:** treat `prepared` as transient and do not push or resolve those rows manually. Use the library APIs for recovery/compaction. `outboxjournal` is reserved and hidden.
+- **Tests and fixtures:** the Node helper now actually forwards `compactOnWrite` and `sendPrevious`; assertions that depended on those options being dropped must be updated. The old worker-bridge example file was replaced by `createWorkerSyncTransport()` from `/worker`.
+- **Custom transports:** the second `context?: { signal?: AbortSignal }` argument is optional, so existing transports keep working. Respect it to make `sync({ signal })` cancelable.
+
 ## [0.0.16] - 2026-10-18
 
 ### Added
@@ -25,11 +73,11 @@ Switch to this if you edit the same rows often, or you want fewer round trips.
 
 - `compactOnWrite` (default `true`). An update replaces the unsynced outbox chain
   for that row with one `compaction` event carrying `compactedAt`, instead of
-  appending another partial update. The folded event keeps its place in the
-  queue and its transaction, and `compaction` / `compactedAt` are sent on push.
-  Set `compactOnWrite: false` only if the server must see every intermediate
-  edit. Server guidance is in `docs/compaction.md`: merge the compacted event
-  with newer upstream updates, do not drop them.
+  appending another update. The folded event keeps its place in the queue and its
+  transaction, carries the full latest row (not a delta), and sends `compaction` /
+  `compactedAt` on push. Set `compactOnWrite: false` only if the server must see
+  every intermediate edit. Server guidance is in `docs/sync.md`: treat a compacted
+  event as an ordinary full-row write.
 - `db.compact()`. Folds unsynced insert/update tails that were written with
   compaction off, or that are still sitting as a chain. Already-synced events
   stay, so a later compact does not upload them again.
@@ -74,7 +122,7 @@ await db.compact();
 
 ### Added
 
-- `db.getPushLimits()` / `db.setPushLimits()`. Read and change `maxPushEvents`
+- `db.getPushLimits()` / `db.setPushLimits()`. Read and change `pushBatchSize`
   and `maxPushBytes` after the database is created.
 
 ## [0.0.11] - 2026-10-06

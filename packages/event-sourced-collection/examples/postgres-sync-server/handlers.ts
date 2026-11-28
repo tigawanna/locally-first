@@ -120,9 +120,9 @@ export async function pushEvents(
 
         const inserted = await client.query<{ global_seq: string }>(
           `INSERT INTO events (
-             event_id, collection_id, type, key, payload, previous,
-             tx_id, client_id, schema_version, client_timestamp
-           ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10)
+             event_id, collection_id, type, key, payload, previous, base_version,
+             tx_id, client_id, schema_version, compaction, compacted_at, client_timestamp
+           ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
            RETURNING global_seq`,
           [
             event.eventId,
@@ -131,9 +131,12 @@ export async function pushEvents(
             String(event.key),
             JSON.stringify(event.payload),
             event.previous == null ? null : JSON.stringify(event.previous),
+            event.baseVersion,
             event.txId,
             event.clientId,
             event.schemaVersion,
+            event.compaction ?? false,
+            event.compactedAt ?? null,
             event.timestamp,
           ],
         );
