@@ -59,7 +59,7 @@ config.Transport = es.HTTPTransport{
 	PullURL: server + "/api/sync/events",
 }
 
-engine, err := es.Open(ctx, es.NewDB(pool), config, es.Table{
+engine, err := es.Open(ctx, es.NewDB(pool), config, &es.Table{
 	Name:    "todos",
 	Key:     "id",
 	Columns: []string{"id", "title", "done"},
@@ -122,8 +122,41 @@ The internal tables are `es_outbox`, `es_inbox`, `es_deadletter`,
 `es_rowversions`, `es_syncmeta` by default. Put `es.SchemaSQL(prefix)` into your
 migration pipeline (or call `es.EnsureSchema` for prototypes). `Open` validates
 every required table and column and fails with a named error if something is
-missing. Declare domain tables with `es.Table`; for custom column handling,
-implement `es.RowStore` instead.
+missing. Domain tables are declared with one of two row stores (pass pointers),
+or your own `es.RowStore`.
+
+### `es.Table`: a column per field
+
+Declare a column `JSON` (or `JSONB`) when it holds objects, arrays or must keep
+a scalar's JSON type: the engine stores it as JSON text and decodes it on read,
+so `{"contacts": ["c1"]}` comes back as an object, not a string. Writing an
+object or array to a column that is not declared JSON fails with
+`es.ErrStructuredValue` rather than silently turning into text.
+
+```go
+_, _ = pool.ExecContext(ctx, `CREATE TABLE resume (id TEXT PRIMARY KEY, name TEXT, layout JSON)`)
+table := &es.Table{Name: "resume", Key: "id", Columns: []string{"id", "name", "layout"}}
+```
+
+### `es.JSONTable`: one JSON document per row
+
+For apps whose rows are validated elsewhere (a schema library on the frontend)
+or have many nested fields. Each row is stored whole as `(row_key, payload)`, so
+payloads round-trip exactly and adding a field needs no migration.
+
+```go
+resumes := &es.JSONTable{Name: "resume"} // Key defaults to "id", Collection to Name
+_ = es.EnsureJSONTables(ctx, pool, resumes) // or run es.JSONTableSQL("resume") in a migration
+rows, err := resumes.List(ctx, pool)       // hydrate a frontend cache
+```
+
+## History
+
+`engine.Outbox(ctx)` and `engine.Inbox(ctx)` return the device's event history;
+the entries marshal to the same JSON field names as the TypeScript
+`OutboxEntry` / `InboxEntry`. `engine.ForgetEvents(ctx, ids)` drops events a
+history view squashed away: only synced outbox and resolved inbox events are
+removed, everything else is skipped and counted. Domain rows never change.
 
 ## Wails
 
@@ -163,9 +196,24 @@ go test -race ./...
 Integration tests use a temporary file, never `:memory:` (each pooled
 connection would get its own independent in-memory database).
 
+`testdata/cravfted-library.json` is real data written by the TypeScript engine
+in a production app (the CraVfted sample library plus a real user's imported
+résumé): every row and the outbox events that produced them. The real-data
+tests (`realdata_test.go`) check that rows round-trip exactly through
+`JSONTable` and JSON columns, that the TypeScript-authored events replay into
+the same final state on a Go device, that two Go devices converge, and that
+history reads and `ForgetEvents` leave rows untouched. Regenerate it from the
+app with:
+
+```bash
+SYNC_FIXTURE_OUT=$PWD/testdata/cravfted-library.json \
+  pnpm --dir ../../../../fullstack/cravfted --filter @repo/app-db test export-sync-fixture
+```
+
 ## Status
 
 Core engine, maintenance, HTTP transport and auto-sync are implemented and
 tested on **both** `modernc.org/sqlite` and `tursogo`; no Turso-specific code was
-needed. Still to do: a runnable Wails example app, codec fuzzing and a large-event
-soak test.
+needed. `JSONTable`, JSON columns and history reads are tested on real app data
+(above). Still to do: server-coordinated compaction (`POST /sync/compact`),
+`es_rowversions` retention, codec fuzzing and a large-event soak test.

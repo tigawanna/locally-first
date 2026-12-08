@@ -61,6 +61,12 @@ origin, eventId}` after commit. A Wails service forwards it to the frontend,
    SQLite. Column type decisions come from `PRAGMA table_info`, never from
    `ColumnTypes()` (Turso does not implement that metadata method).
 
+9. **Structured values need a JSON home.** Objects and arrays go either into a
+   column declared `JSON` (encoded on write, decoded on read) or into a
+   `JSONTable`, which stores the whole row as one document. Writing one into any
+   other column is an error (`ErrStructuredValue`): silently storing JSON text
+   would send a string where every other engine expects an object.
+
 ## What is deliberately absent
 
 - `prepared` / `outboxjournal` / crash reconciliation (see decision 1).
