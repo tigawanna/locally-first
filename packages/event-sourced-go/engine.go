@@ -70,6 +70,7 @@ func Open(ctx context.Context, db DB, cfg Config, stores ...RowStore) (*Engine, 
 	}
 
 	var descriptors []*Table
+	var jsonTables []*JSONTable
 	for _, store := range stores {
 		if store == nil {
 			return nil, fmt.Errorf("es: nil RowStore")
@@ -93,11 +94,17 @@ func Open(ctx context.Context, db DB, cfg Config, stores ...RowStore) (*Engine, 
 			engine.compiled[id] = compiled
 			descriptors = append(descriptors, table)
 		}
+		if table, ok := store.(*JSONTable); ok {
+			jsonTables = append(jsonTables, table)
+		}
 		engine.order = append(engine.order, id)
 	}
 	sort.Strings(engine.order)
 
 	if err := verifySchema(ctx, db, cfg.SchemaPrefix, descriptors); err != nil {
+		return nil, err
+	}
+	if err := verifyJSONTables(ctx, db, jsonTables); err != nil {
 		return nil, err
 	}
 	if err := engine.loadSyncMeta(ctx); err != nil {

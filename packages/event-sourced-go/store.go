@@ -184,9 +184,12 @@ func (c *compiledTable) Get(ctx context.Context, tx Executor, key Key) (Payload,
 }
 
 func (c *compiledTable) Put(ctx context.Context, tx Executor, row Payload, mode PutMode) error {
-	for column := range row {
+	for column, value := range row {
 		if !c.columnSet[column] {
 			return fmt.Errorf("%w: %s.%s", ErrUnknownColumn, c.table.Name, column)
+		}
+		if isStructured(value) && !isJSONColumn(c.table.declared[column]) {
+			return fmt.Errorf("%w: %s.%s", ErrStructuredValue, c.table.Name, column)
 		}
 	}
 

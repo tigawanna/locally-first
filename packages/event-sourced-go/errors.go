@@ -15,6 +15,10 @@ var (
 	ErrUnknownColumn = errors.New("es: unknown column")
 	// ErrNotFound means an update targeted a row that does not exist.
 	ErrNotFound = errors.New("es: row not found")
+	// ErrStructuredValue means an object or array was written to a column that
+	// is not declared JSON. Declare the column JSON, or use JSONTable.
+	ErrStructuredValue = errors.New("es: object or array needs a JSON column")
+
 	// ErrDuplicateKey means an insert targeted a key that already exists.
 	ErrDuplicateKey = errors.New("es: duplicate key")
 	// ErrUnsyncedChanges means resetLocalReplica would discard unpushed events.

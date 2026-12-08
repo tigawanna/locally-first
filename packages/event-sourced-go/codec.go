@@ -1,6 +1,7 @@
 package eventsourced
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -218,6 +219,13 @@ func KeyString(key Key) string {
 // SQLValue converts a normalized payload value into a driver value, using the
 // column's declared type where the two engines disagree (booleans and blobs).
 func SQLValue(value any, declaredType string) any {
+	if value != nil && isJSONColumn(declaredType) {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return fmt.Sprint(value)
+		}
+		return string(encoded)
+	}
 	switch typed := value.(type) {
 	case nil:
 		return nil
@@ -253,6 +261,11 @@ func SQLValue(value any, declaredType string) any {
 
 // ScanValue converts a value scanned from a column into a JSON-safe value.
 func ScanValue(value any, declaredType string) any {
+	if isJSONColumn(declaredType) {
+		if decoded, ok := decodeJSONColumn(value); ok {
+			return decoded
+		}
+	}
 	switch typed := value.(type) {
 	case nil, bool, int64, float64:
 		if number, ok := value.(int64); ok && isBoolColumn(declaredType) {
@@ -276,6 +289,42 @@ func ScanValue(value any, declaredType string) any {
 		return normalizeValue(typed)
 	default:
 		return fmt.Sprint(typed)
+	}
+}
+
+// isJSONColumn reports a column declared as JSON (JSON, JSONB, ...). Its values
+// are stored as JSON text and decoded on read, so nested objects, arrays and
+// typed scalars round-trip exactly.
+func isJSONColumn(declaredType string) bool {
+	return strings.Contains(strings.ToUpper(declaredType), "JSON")
+}
+
+func decodeJSONColumn(value any) (any, bool) {
+	var text []byte
+	switch typed := value.(type) {
+	case string:
+		text = []byte(typed)
+	case []byte:
+		text = typed
+	default:
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(text))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, false
+	}
+	return normalizeValue(decoded), true
+}
+
+// isStructured reports values that only a JSON column can hold.
+func isStructured(value any) bool {
+	switch value.(type) {
+	case map[string]any, []any, Payload:
+		return true
+	default:
+		return false
 	}
 }
 
