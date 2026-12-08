@@ -150,6 +150,36 @@ _ = es.EnsureJSONTables(ctx, pool, resumes) // or run es.JSONTableSQL("resume") 
 rows, err := resumes.List(ctx, pool)       // hydrate a frontend cache
 ```
 
+### Querying a `JSONTable`
+
+`JSONTable.Query` and `JSONTable.Count` filter, sort and page rows by fields of
+the stored payload, so a host can expose one generic query (for example as a
+Wails binding) instead of a method per screen. `es.Query` is plain JSON-friendly
+data:
+
+```go
+rows, err := resumes.Query(ctx, pool, es.Query{
+	Where: &es.Filter{And: []es.Filter{
+		{Field: "userId", Op: es.OpEq, Value: userID},
+		{Field: "layout.sections.0.enabled", Op: es.OpEq, Value: true},
+		{Or: []es.Filter{
+			{Field: "name", Op: es.OpILike, Value: "%front%"},
+			{Field: "headline", Op: es.OpILike, Value: "%front%"},
+		}},
+	}},
+	OrderBy: []es.OrderTerm{{Field: "updatedAt", Desc: true}},
+	Limit:   20,
+	Offset:  40,
+})
+total, err := resumes.Count(ctx, pool, nil)
+```
+
+Operators: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `like` (case-sensitive),
+`ilike`, `isNull`; combinators `and`, `or`, `not`. Fields are payload paths
+(`a.b.0.c`) validated segment by segment; the JSON path and every value are bound
+parameters, so input is never spliced into SQL. Bad input fails with
+`es.ErrBadQuery`. Ordering always ends with the row key, so pages are stable.
+
 ## History
 
 `engine.Outbox(ctx)` and `engine.Inbox(ctx)` return the device's event history;
