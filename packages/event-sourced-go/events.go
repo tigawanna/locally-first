@@ -60,6 +60,9 @@ func (e *Engine) ForgetEvents(ctx context.Context, eventIDs []string) (ForgetRes
 	if len(eventIDs) == 0 {
 		return result, nil
 	}
+	// An echoed event has the same id in the outbox and the inbox, so skipped
+	// counts distinct ids removed from neither table.
+	removed := make(map[string]bool, len(eventIDs))
 	err := e.db.Write(ctx, func(tx Executor) error {
 		for _, chunk := range chunkStrings(eventIDs, 500) {
 			args := make([]any, len(chunk))
@@ -67,34 +70,43 @@ func (e *Engine) ForgetEvents(ctx context.Context, eventIDs []string) (ForgetRes
 				args[index] = id
 			}
 			in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + ")"
-
-			removed, err := tx.ExecContext(ctx,
-				"DELETE FROM "+quoteIdent(e.schema.Outbox())+" WHERE is_synced = 1 AND event_id IN "+in, args...)
-			if err != nil {
-				return err
+			for _, table := range []string{e.schema.Outbox(), e.schema.Inbox()} {
+				rows, err := scanRows(ctx, tx,
+					"SELECT event_id FROM "+quoteIdent(table)+" WHERE is_synced = 1 AND event_id IN "+in, args...)
+				if err != nil {
+					return err
+				}
+				if len(rows) == 0 {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx,
+					"DELETE FROM "+quoteIdent(table)+" WHERE is_synced = 1 AND event_id IN "+in, args...); err != nil {
+					return err
+				}
+				for _, row := range rows {
+					removed[textValue(row, "event_id")] = true
+				}
+				if table == e.schema.Outbox() {
+					result.Outbox += len(rows)
+				} else {
+					result.Inbox += len(rows)
+				}
 			}
-			outbox, err := removed.RowsAffected()
-			if err != nil {
-				return err
-			}
-			removed, err = tx.ExecContext(ctx,
-				"DELETE FROM "+quoteIdent(e.schema.Inbox())+" WHERE is_synced = 1 AND event_id IN "+in, args...)
-			if err != nil {
-				return err
-			}
-			inbox, err := removed.RowsAffected()
-			if err != nil {
-				return err
-			}
-			result.Outbox += int(outbox)
-			result.Inbox += int(inbox)
 		}
 		return nil
 	})
 	if err != nil {
 		return ForgetResult{}, err
 	}
-	result.Skipped = len(eventIDs) - result.Outbox - result.Inbox
+	distinct := make(map[string]bool, len(eventIDs))
+	for _, id := range eventIDs {
+		distinct[id] = true
+	}
+	for id := range distinct {
+		if !removed[id] {
+			result.Skipped++
+		}
+	}
 	return result, nil
 }
 

@@ -173,8 +173,9 @@ func TestHistoryReadsAndForgetEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if forgot.Outbox != len(ids)-1 || forgot.Skipped != 1 {
-		t.Fatalf("forget = %+v, want %d removed and 1 skipped", forgot, len(ids)-1)
+	// Synced events are echoed into the inbox under the same id; both copies go.
+	if forgot.Outbox != len(ids)-1 || forgot.Inbox != len(ids)-1 || forgot.Skipped != 1 {
+		t.Fatalf("forget = %+v, want %d removed from each table and 1 skipped", forgot, len(ids)-1)
 	}
 	if got := author.rows(t, "resumeSkill")[es.KeyString(skill["id"])]["name"]; got != "Go" {
 		t.Fatalf("forgetting history changed the row: name = %v", got)

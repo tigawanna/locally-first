@@ -79,8 +79,13 @@ func (e *Engine) pullInbox(ctx context.Context, transport Transport) (PullOutcom
 			}
 			if localOrigin && applied {
 				if e.cfg.RecordLocalEchoes {
+					// Recorded already resolved, like the TypeScript engine's
+					// markInboxEventResolved: the row watermark proves it is applied.
 					if err := e.db.Write(ctx, func(tx Executor) error {
-						return e.insertInbox(ctx, tx, input)
+						if err := e.insertInbox(ctx, tx, input); err != nil {
+							return err
+						}
+						return e.resolveInbox(ctx, tx, input.EventID, false, "")
 					}); err != nil {
 						return outcome, err
 					}

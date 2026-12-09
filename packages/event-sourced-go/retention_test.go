@@ -107,3 +107,33 @@ func TestPruneRowVersionsRespectsPullOverlap(t *testing.T) {
 		t.Fatalf("an overlap larger than the cursor must keep everything, removed %d", result.Removed)
 	}
 }
+
+// A device's own events come back on pull; with RecordLocalEchoes (the
+// default) they are recorded already resolved, as in the TypeScript engine,
+// so the inbox holds no unresolved rows the cursor has passed.
+func TestLocalEchoesAreRecordedResolved(t *testing.T) {
+	ctx := context.Background()
+	fixture := loadRealFixture(t)
+	backend := mocksync.New(mocksync.WithBackendID("v1"))
+	device := openRealDevice(t, fixture.collectionNames(), func(config *es.Config) { config.Transport = backend })
+	for _, row := range fixture.Collections["resumeSkill"][:5] {
+		if err := device.engine.Insert(ctx, "resumeSkill", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := device.engine.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := device.engine.Inbox(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox) != 5 {
+		t.Fatalf("want 5 recorded echoes, got %d", len(inbox))
+	}
+	for _, entry := range inbox {
+		if !entry.IsSynced || entry.IsSkipped {
+			t.Fatalf("echo %s not recorded as resolved: %+v", entry.EventID, entry)
+		}
+	}
+}
