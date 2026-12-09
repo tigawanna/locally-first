@@ -88,6 +88,12 @@ func (a *AutoSync) loop() {
 		case <-ticks:
 			reset(0)
 		case <-timer.C:
+			// Offline: skip this run and release SyncNow callers; the next
+			// tick, local edit or SyncNow tries again.
+			if !a.opts.IsOnline() {
+				a.finishWaiters(SyncResult{})
+				continue
+			}
 			result, err := a.engine.Sync(a.ctx)
 
 			if err != nil || len(result.Errors) > 0 {

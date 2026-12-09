@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,4 +217,41 @@ func TestAutoSyncRunsAndStops(t *testing.T) {
 		t.Fatal("auto sync never pulled")
 	}
 	auto.Stop()
+}
+
+func TestAutoSyncHonoursIsOnline(t *testing.T) {
+	backend := newStubTransport()
+	engine, _ := openTestEngine(t, func(config *Config) {
+		config.Transport = backend
+	}, todoTable())
+	var online atomic.Bool
+	auto, err := engine.StartAutoSync(context.Background(), AutoSyncOptions{
+		Debounce: 5 * time.Millisecond,
+		Interval: 10 * time.Millisecond,
+		IsOnline: online.Load,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auto.Stop()
+
+	if err := engine.Insert(context.Background(), "todos", map[string]any{"id": "t1", "title": "offline edit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auto.SyncNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // several ticks
+	if backend.PullCalls() != 0 || len(backend.BatchSizes()) != 0 {
+		t.Fatalf("offline auto-sync talked to the server: %d pulls, %d pushes", backend.PullCalls(), len(backend.BatchSizes()))
+	}
+
+	online.Store(true)
+	result, err := auto.SyncNow(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Pushed != 1 {
+		t.Fatalf("online SyncNow pushed %d, want 1", result.Pushed)
+	}
 }
