@@ -75,8 +75,12 @@ origin, eventId}` after commit. A Wails service forwards it to the frontend,
   the write mutex and the sync gate.
 - Bundler-specific helpers, lazy singletons, worker transports.
 
-## Known open issue
+## Row watermark retention
 
-`es_rowversions` grows with every touched synced key and has no prune path, as
-in the TypeScript engine. Safe retention must not allow an old replayed event
-to overwrite newer row state, so a simple age cutoff is not enough.
+`es_rowversions` keeps one entry per touched key. `Engine.PruneRowVersions`
+drops entries that can no longer protect anything: the row is deleted, its
+globalSeq is at or below the pull cursor minus `PullOverlap`, and no unsynced
+outbox or unresolved inbox event names it. Live rows keep their entry because
+it is the `baseVersion` for conflict detection. A backend reset replays from
+zero in server order, so an old insert for a pruned row is followed by its
+delete in the same pull.

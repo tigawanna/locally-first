@@ -108,6 +108,8 @@ Do not write synced tables directly with your pool: that bypasses the outbox.
 
 - `Sync(ctx)` pushes then pulls; overlapping calls queue behind a context-cancellable gate.
 - `ManualSync(ctx)` also drains unresolved inbox rows even when sync is disabled.
+- `PruneRowVersions(ctx)` drops watermarks for deleted rows that no pull can
+  reach again; run it after `PruneSyncedEvents`.
 - `StartAutoSync(ctx, opts)` returns a controller with `SyncNow(ctx)` and `Stop()`.
 - `SetSyncEnabled(ctx, bool)` persists the device-local preference.
 - `SubscribeChanges(func(Change))` is the replacement for `useLiveQuery`: forward
@@ -245,5 +247,6 @@ SYNC_FIXTURE_OUT=$PWD/testdata/cravfted-library.json \
 Core engine, maintenance, HTTP transport and auto-sync are implemented and
 tested on **both** `modernc.org/sqlite` and `tursogo`; no Turso-specific code was
 needed. `JSONTable`, JSON columns and history reads are tested on real app data
-(above). Still to do: server-coordinated compaction (`POST /sync/compact`),
-`es_rowversions` retention, codec fuzzing and a large-event soak test.
+(above). `PruneRowVersions` bounds `es_rowversions` (see ARCHITECTURE.md). Still
+to do: server-coordinated compaction (`POST /sync/compact`), codec fuzzing and a
+large-event soak test.
