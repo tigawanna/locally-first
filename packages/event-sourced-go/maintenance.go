@@ -294,16 +294,11 @@ func (e *Engine) ResetLocalReplica(ctx context.Context, options ResetOptions) (R
 			if store.IsLocalOnly() {
 				continue
 			}
-			keys, err := scanRows(ctx, tx,
-				"SELECT "+quoteIdent(store.KeyColumn())+" AS key FROM "+quoteIdent(e.sqlTableName(id)))
+			keys, err := e.storeKeys(ctx, tx, id)
 			if err != nil {
 				return err
 			}
-			for _, row := range keys {
-				key, err := NormalizeKey(row["key"])
-				if err != nil {
-					continue
-				}
+			for _, key := range keys {
 				if _, err := store.Delete(ctx, tx, key); err != nil {
 					return err
 				}

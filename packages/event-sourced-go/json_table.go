@@ -155,6 +155,25 @@ func (t *JSONTable) Delete(ctx context.Context, tx Executor, key Key) (bool, err
 	return affected > 0, nil
 }
 
+// Keys implements KeyLister. KeyColumn names the payload field; the SQL key
+// column is row_key, so the engine can't select keys by KeyColumn here.
+func (t *JSONTable) Keys(ctx context.Context, tx Executor) ([]Key, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+jsonTableKeyColumn+" FROM "+quoteIdent(t.Name))
+	if err != nil {
+		return nil, fmt.Errorf("es: list keys of %s: %w", t.Name, err)
+	}
+	defer rows.Close()
+	var keys []Key
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("es: scan %s key: %w", t.Name, err)
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
 // List returns every row in key order. Hosts use it to hydrate a frontend
 // cache; writes still go through the engine.
 func (t *JSONTable) List(ctx context.Context, db Executor) ([]Payload, error) {

@@ -282,16 +282,11 @@ func (e *Engine) reconcileBackend(ctx context.Context, received string) (bool, i
 			if store.IsLocalOnly() {
 				continue
 			}
-			rows, err := scanRows(ctx, tx,
-				"SELECT "+quoteIdent(store.KeyColumn())+" AS key FROM "+quoteIdent(e.sqlTableName(id)))
+			keys, err := e.storeKeys(ctx, tx, id)
 			if err != nil {
 				return err
 			}
-			for _, row := range rows {
-				key, err := NormalizeKey(row["key"])
-				if err != nil {
-					continue
-				}
+			for _, key := range keys {
 				if _, err := store.Delete(ctx, tx, key); err != nil {
 					return err
 				}

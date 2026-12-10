@@ -253,6 +253,26 @@ func (e *Engine) keyColumn(id string) string {
 	return ""
 }
 
+// storeKeys lists every key a collection holds.
+func (e *Engine) storeKeys(ctx context.Context, tx Executor, id string) ([]Key, error) {
+	store := e.stores[id]
+	if lister, ok := store.(KeyLister); ok {
+		return lister.Keys(ctx, tx)
+	}
+	rows, err := scanRows(ctx, tx,
+		"SELECT "+quoteIdent(store.KeyColumn())+" AS key FROM "+quoteIdent(e.sqlTableName(id)))
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]Key, 0, len(rows))
+	for _, row := range rows {
+		if key, err := NormalizeKey(row["key"]); err == nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
 func (e *Engine) sqlTableName(id string) string {
 	if compiled, ok := e.compiled[id]; ok {
 		return compiled.table.Name

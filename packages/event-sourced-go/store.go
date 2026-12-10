@@ -31,6 +31,14 @@ type RowStore interface {
 	Delete(ctx context.Context, tx Executor, key Key) (bool, error)
 }
 
+// KeyLister is optional for a custom RowStore. The engine lists a store's keys
+// when it rebuilds the local replica (ResetLocalReplica, an authoritative
+// pull). Without it the engine selects KeyColumn() from a table named after
+// the collection, which only holds for Table.
+type KeyLister interface {
+	Keys(ctx context.Context, tx Executor) ([]Key, error)
+}
+
 // Table describes one synced table. Create the table in your own migrations and
 // pass the descriptor to Open.
 type Table struct {
