@@ -21,8 +21,8 @@ type AutoSync struct {
 	notify  chan struct{}
 }
 
-// StartAutoSync schedules an initial run, then reacts to new pending events,
-// the optional interval and explicit SyncNow calls.
+// StartAutoSync schedules an initial run, then syncs on the optional interval
+// or aligned slots, after failures, and on explicit SyncNow calls.
 func (e *Engine) StartAutoSync(parent context.Context, opts AutoSyncOptions) (*AutoSync, error) {
 	if e.isClosed() {
 		return nil, ErrClosed
@@ -62,7 +62,16 @@ func (a *AutoSync) loop() {
 	defer timer.Stop()
 	var ticker *time.Ticker
 	var ticks <-chan time.Time
-	if a.opts.Interval > 0 {
+	// A nil channel blocks forever in select, so whichever schedule is off
+	// simply never fires: no extra flags needed.
+	var slots *slotClock
+	var slotTicks <-chan time.Time
+	var holdUntil time.Time // aligned: the server asked us to wait until then
+	if a.opts.Align > 0 {
+		slots = newSlotClock(a.opts)
+		slotTicks = slots.timer.C
+		defer slots.stop()
+	} else if a.opts.Interval > 0 {
 		ticker = time.NewTicker(a.opts.Interval)
 		ticks = ticker.C
 		defer ticker.Stop()
@@ -87,6 +96,12 @@ func (a *AutoSync) loop() {
 			reset(a.opts.Debounce)
 		case <-ticks:
 			reset(0)
+		case <-slotTicks:
+			// A slot inside a server batch hold is skipped; the hold's own
+			// timer runs the sync when it ends.
+			if slots.due() && !wallNow().Before(holdUntil) {
+				reset(0)
+			}
 		case <-timer.C:
 			// Offline: skip this run and release SyncNow callers; the next
 			// tick, local edit or SyncNow tries again.
@@ -101,10 +116,19 @@ func (a *AutoSync) loop() {
 					if a.opts.OnError != nil {
 						a.opts.OnError(result)
 					}
-					reset(a.opts.RetryDelay)
+					// Aligned: the next slot is the retry, so a failing
+					// server is not hit between slots.
+					if slots == nil {
+						reset(a.opts.RetryDelay)
+					}
 				}
-			} else if result.BatchHold != nil && result.BatchHold.DelayRemaining > 0 {
-				reset(result.BatchHold.DelayRemaining)
+			} else if hold := result.BatchHold; hold != nil && hold.DelayRemaining > 0 {
+				// Aligned: a hold that ends before the next slot is covered
+				// by that slot's run.
+				if slots == nil || hold.DelayRemaining > slots.untilSlot() {
+					holdUntil = wallNow().Add(hold.DelayRemaining)
+					reset(hold.DelayRemaining)
+				}
 			}
 			a.finishWaiters(result)
 		}

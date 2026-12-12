@@ -142,11 +142,23 @@ type ResetResult struct {
 
 // AutoSyncOptions configures the scheduling goroutine.
 type AutoSyncOptions struct {
+	// Interval is a plain repeating sync. Ignored when Align is set.
 	Interval   time.Duration
 	Debounce   time.Duration
 	RetryDelay time.Duration
-	IsOnline   func() bool
-	OnError    func(SyncResult)
+	// Align syncs on fixed UTC wall-clock slots instead of Interval: multiples
+	// of Align since the Unix epoch (15*time.Minute gives :00, :15, :30, :45 on
+	// every device). Failed runs retry at the next slot instead of after
+	// RetryDelay, and a server batch hold runs at the later of the hold and the
+	// next slot. The first run and SyncNow stay immediate. Zero turns it off.
+	Align time.Duration
+	// AlignOffset shifts every slot, e.g. 2*time.Minute for :02, :17, ...
+	AlignOffset time.Duration
+	// AlignJitter adds a random 0..AlignJitter delay to each slot run, so many
+	// devices do not hit the server in the same millisecond.
+	AlignJitter time.Duration
+	IsOnline    func() bool
+	OnError     func(SyncResult)
 }
 
 // Config is created with DefaultConfig and edited field by field, so boolean

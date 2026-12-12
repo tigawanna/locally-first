@@ -110,7 +110,10 @@ Do not write synced tables directly with your pool: that bypasses the outbox.
 - `ManualSync(ctx)` also drains unresolved inbox rows even when sync is disabled.
 - `PruneRowVersions(ctx)` drops watermarks for deleted rows that no pull can
   reach again; run it after `PruneSyncedEvents`.
-- `StartAutoSync(ctx, opts)` returns a controller with `SyncNow(ctx)` and `Stop()`.
+- `StartAutoSync(ctx, opts)` returns a controller with `SyncNow(ctx)` and `Stop()`. Set `opts.Align`
+  (e.g. `15 * time.Minute`, with optional `AlignOffset` / `AlignJitter`) to sync on
+  fixed UTC wall-clock slots instead of `Interval`; failed runs retry at the next
+  slot, and `SyncNow` stays immediate.
 - `SetSyncEnabled(ctx, bool)` persists the device-local preference.
 - `SubscribeChanges(func(Change))` is the replacement for `useLiveQuery`: forward
   changes to your UI's query cache.
