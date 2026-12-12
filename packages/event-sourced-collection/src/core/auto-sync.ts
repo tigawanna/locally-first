@@ -1,5 +1,6 @@
 import type { Collection } from "@tanstack/db";
 
+import { startSlotClock, type SlotClock } from "./auto-sync-align";
 import type { OutboxEntry } from "./types";
 import type { AutoSyncController, AutoSyncOptions, SyncOptions, SyncResult } from "./types";
 
@@ -27,7 +28,8 @@ export function createAutoSyncController(
   onStop: () => void = () => {},
 ): AutoSyncController {
   const debounceMs = Math.max(0, options.debounceMs ?? 250);
-  const intervalMs = Math.max(0, options.intervalMs ?? 0);
+  const align = options.align && options.align.everyMs > 0 ? options.align : null;
+  const intervalMs = align ? 0 : Math.max(0, options.intervalMs ?? 0);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? 5_000);
   const isOnline = options.isOnline ?? (() => true);
   const waiters = new Set<(result: SyncResult) => void>();
@@ -37,6 +39,9 @@ export function createAutoSyncController(
   let needsRun = false;
   let scheduledTimer: ReturnType<typeof setTimeout> | null = null;
   let intervalTimer: ReturnType<typeof setInterval> | null = null;
+  let slots: SlotClock | null = null;
+  /** Aligned: the server asked us to wait until then; slot runs before it are skipped. */
+  let holdUntil = 0;
   let controller = new AbortController();
 
   const clearScheduled = (): void => {
@@ -53,6 +58,24 @@ export function createAutoSyncController(
       scheduledTimer = null;
       void run();
     }, delayMs);
+  };
+
+  /** Aligned: the next slot is the retry, so a failing server is not hit between slots. */
+  const scheduleRetry = (): void => {
+    if (!slots) schedule(retryDelayMs);
+  };
+
+  /** Aligned: a hold that ends before the next slot is covered by that slot's run. */
+  const scheduleHold = (holdMs: number): void => {
+    if (slots && holdMs <= slots.untilSlot()) return;
+    holdUntil = Date.now() + holdMs;
+    schedule(holdMs);
+  };
+
+  /** Automatic triggers wait for the next slot when aligned, else run after `delayMs`. */
+  const trigger = (delayMs: number): void => {
+    if (slots) slots.recheck();
+    else schedule(delayMs);
   };
 
   const canRun = (): boolean => {
@@ -91,9 +114,9 @@ export function createAutoSyncController(
         result = await db.sync({ signal: controller.signal });
         if (result.errors.length > 0 && !controller.signal.aborted) {
           options.onError?.(result);
-          schedule(retryDelayMs);
+          scheduleRetry();
         } else if (result.batchHold) {
-          schedule(Math.max(0, result.batchHold.delayRemainingMs ?? 0));
+          scheduleHold(Math.max(0, result.batchHold.delayRemainingMs ?? 0));
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -101,7 +124,7 @@ export function createAutoSyncController(
             ...EMPTY_RESULT,
             errors: [error instanceof Error ? error : new Error(String(error))],
           });
-          schedule(retryDelayMs);
+          scheduleRetry();
         }
       } finally {
         options.signal?.removeEventListener("abort", externalAbort);
@@ -125,22 +148,31 @@ export function createAutoSyncController(
           const hasNewPendingEvent = changes.some(
             (change) => change.type === "insert" && !change.value.sync,
           );
-          if (hasNewPendingEvent) schedule(debounceMs);
+          if (hasNewPendingEvent) trigger(debounceMs);
         });
   const unsubscribePending = (): void => pendingSubscription?.unsubscribe();
   const unsubscribeEnabled = db.subscribeSyncEnabled?.((enabled) => {
     if (enabled) schedule(0);
   });
 
-  if (intervalMs > 0) {
+  if (align) {
+    slots = startSlotClock({
+      align,
+      onSlot: () => {
+        if (Date.now() < holdUntil) return;
+        clearScheduled();
+        void run();
+      },
+    });
+  } else if (intervalMs > 0) {
     intervalTimer = setInterval(() => schedule(0), intervalMs);
   }
 
   const browserWindow = typeof window === "undefined" ? null : window;
   const browserDocument = typeof document === "undefined" ? null : document;
-  const onOnline = (): void => schedule(0);
+  const onOnline = (): void => trigger(0);
   const onVisibility = (): void => {
-    if (browserDocument?.visibilityState === "visible") schedule(0);
+    if (browserDocument?.visibilityState === "visible") trigger(0);
   };
   browserWindow?.addEventListener("online", onOnline);
   browserDocument?.addEventListener("visibilitychange", onVisibility);
@@ -160,6 +192,8 @@ export function createAutoSyncController(
       clearInterval(intervalTimer);
       intervalTimer = null;
     }
+    slots?.stop();
+    slots = null;
     unsubscribePending();
     unsubscribeEnabled?.();
     browserWindow?.removeEventListener("online", onOnline);

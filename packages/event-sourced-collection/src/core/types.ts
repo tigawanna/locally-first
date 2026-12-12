@@ -670,9 +670,28 @@ export type SyncOptions = {
   signal?: AbortSignal;
 };
 
+/** Fixed UTC wall-clock sync slots; see `AutoSyncOptions.align`. */
+export type AutoSyncAlign = {
+  /** Slot length. `15 * 60_000` syncs at :00, :15, :30 and :45 on every device. */
+  everyMs: number;
+  /** Shifts every slot, e.g. `120_000` for :02, :17, ... */
+  offsetMs?: number;
+  /** Random 0..jitterMs delay per slot run, so devices do not all hit the server at once. */
+  jitterMs?: number;
+};
+
 export type AutoSyncOptions = SyncOptions & {
-  /** Periodic fallback. Omit (or use 0) for event/connectivity-driven sync only. */
+  /** Periodic fallback. Omit (or use 0) for event/connectivity-driven sync only. Ignored with `align`. */
   intervalMs?: number;
+  /**
+   * Sync on fixed UTC wall-clock slots (multiples of `everyMs` since the Unix
+   * epoch) so a scale-to-zero server wakes once per slot for every device.
+   * Every automatic trigger then waits for the next slot: pending changes,
+   * reconnects, the tab becoming visible, and retries after errors. A server
+   * batch hold runs at the later of the hold and the next slot. The first run,
+   * re-enabling sync, and `syncNow()` stay immediate.
+   */
+  align?: AutoSyncAlign;
   /** Coalesces outbox changes into one sync. Defaults to 250ms. */
   debounceMs?: number;
   /** Sync when pending outbox rows change. Defaults to true. */

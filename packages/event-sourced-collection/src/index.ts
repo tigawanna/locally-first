@@ -34,6 +34,7 @@ export type {
 } from "./testing/mock-sync-backend";
 
 export type {
+  AutoSyncAlign,
   AutoSyncController,
   AutoSyncOptions,
   BackendMismatchPolicy,

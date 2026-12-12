@@ -426,6 +426,20 @@ failed runs, and responds to reconnect/foreground events. It always respects the
 engine's `syncEnabled` gate. Omit `intervalMs` for event/connectivity-driven sync
 only.
 
+For a scale-to-zero server, sync on fixed UTC slots instead so every device
+wakes it in the same short window:
+
+```typescript
+database.startAutoSync({
+  align: { everyMs: 15 * 60_000, jitterMs: 30_000 }, // :00, :15, :30, :45 UTC, spread over 30 s
+  isOnline: () => navigator.onLine,
+});
+```
+
+With `align`, pending changes, reconnects, foreground events and retries all wait
+for the next slot (a server batch hold runs at the later of the two). The first
+run, re-enabling sync, and `syncNow()` stay immediate. `intervalMs` is ignored.
+
 Gate rendering on initialization, then read the engine preference with
 `useDbSyncEnabled`:
 

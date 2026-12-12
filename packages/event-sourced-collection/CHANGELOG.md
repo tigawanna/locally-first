@@ -16,6 +16,7 @@ reading internal collections should review the migration notes below.
 
 - `defineCollections()` for one typed collection registry shared by `AppDb` and the runtime factory.
 - `db.startAutoSync(options?)` with pending/reconnect/foreground scheduling, optional polling, coalescing, connectivity checks, retry delay, and cancellation. It replaces the common React Query polling wrapper.
+- `startAutoSync({ align: { everyMs, offsetMs?, jitterMs? } })` syncs on fixed UTC wall-clock slots (multiples of `everyMs` since the epoch), so a scale-to-zero server wakes once per slot for every device. Automatic triggers and retries wait for the next slot; `syncNow()` stays immediate. Exported type `AutoSyncAlign`.
 - `subscribeSyncEnabled()`, `useDbSyncEnabled()`, and `useDbManualSync()` for the durable engine-owned sync preference.
 - `{ signal }` options for `sync()` / `manualSync()`; `createHttpTransport()` and custom transports can receive the signal.
 - `maxPullPages` (default 1000) and exported `PullPageLimitError`.
