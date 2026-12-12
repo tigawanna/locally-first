@@ -7,16 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.0.17] - 2026-12-12
+
 This release changes how mutations become durable, how replicas converge, and who
 owns background sync and the sync preference. Ordinary collection reads/writes are
 unchanged, but server authors, apps with custom settings/polling layers, and apps
 reading internal collections should review the migration notes below.
 
+**Upgrading from 0.0.16, in short:**
+
+- `setSyncEnabled()` is now async and the engine stores the preference itself. Drop any mirrored `syncEnabled` field in your own settings rows.
+- Replace hand-rolled sync polling with `db.startAutoSync()`. Pass `align` for fixed UTC sync slots.
+- Platform helpers take `modules` instead of `load`.
+- Servers with `conflictDetection` enabled should reject stale `baseVersion` writes with `CONFLICT`.
+
 ### Added
 
-- `defineCollections()` for one typed collection registry shared by `AppDb` and the runtime factory.
+- `defineCollections()` (from `/utils`) for one typed collection registry shared by `AppDb` and the runtime factory.
 - `db.startAutoSync(options?)` with pending/reconnect/foreground scheduling, optional polling, coalescing, connectivity checks, retry delay, and cancellation. It replaces the common React Query polling wrapper.
-- `startAutoSync({ align: { everyMs, offsetMs?, jitterMs? } })` syncs on fixed UTC wall-clock slots (multiples of `everyMs` since the epoch), so a scale-to-zero server wakes once per slot for every device. Automatic triggers and retries wait for the next slot; `syncNow()` stays immediate. Exported type `AutoSyncAlign`.
+- `startAutoSync({ align: { everyMs, offsetMs?, jitterMs? } })` syncs on fixed UTC wall-clock slots (multiples of `everyMs` since the epoch; `15 * 60_000` gives :00, :15, :30, :45 on every device), so a scale-to-zero server wakes once per slot instead of once per device. Pending changes, reconnects, foreground events and error retries wait for the next slot; `jitterMs` spreads each run over a random window. The first run, re-enabling sync, and `syncNow()` stay immediate. A server batch hold wins over a slot that falls inside it. The slot clock re-reads the wall clock at least once a minute, so a suspended laptop or throttled tab catches up. With `align`, `intervalMs` is ignored. New exported type `AutoSyncAlign`.
 - `subscribeSyncEnabled()`, `useDbSyncEnabled()`, and `useDbManualSync()` for the durable engine-owned sync preference.
 - `{ signal }` options for `sync()` / `manualSync()`; `createHttpTransport()` and custom transports can receive the signal.
 - `maxPullPages` (default 1000) and exported `PullPageLimitError`.
@@ -33,7 +42,7 @@ reading internal collections should review the migration notes below.
 - **Platform helpers:** use `modules` instead of `load` and forward all shared options through one path, so `sendPrevious`, `compactOnWrite`, and `maxPullPages` now work consistently in browser, Node, and React Native helpers.
 - **Defaults and indexes:** `pushBatchSize` defaults to 20 (clamped to 1–100); omitting an index's `indexType` now uses `BasicIndex`.
 - **Sync preference:** `setSyncEnabled()` is async and persists the preference in `syncmeta`. An explicit `syncEnabled` config option still wins on startup; omit it to reuse the stored preference.
-- **Deprecations:** root exports of `createMockSyncBackend`, Web Locks helpers, `createLazySingleton`/`resolveModules`, and push presets still work but are deprecated in favor of focused subpaths. Settings-specific React hooks remain under `/react/settings`.
+- **Deprecations:** root exports of `createMockSyncBackend`, Web Locks helpers, `createLazySingleton`/`resolveModules`/`defineCollections`, and push presets still work but are deprecated in favor of focused subpaths. Settings-specific React hooks remain under `/react/settings`.
 
 ### Fixed
 
