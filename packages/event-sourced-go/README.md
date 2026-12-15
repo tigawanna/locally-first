@@ -21,16 +21,21 @@ Full design and build plan: [PLAN.md](./PLAN.md). Decisions:
 go get github.com/tigawanna/locally-first/packages/event-sourced-go
 ```
 
-The host app chooses the `database/sql` driver. For a Wails app using Turso:
+The host app chooses the `database/sql` driver. For a Wails app using
+[liustack/sqlite](https://github.com/liustack/sqlite) (pure Go, no CGo):
 
 ```go
 import (
-	_ "turso.tech/database/tursogo" // no CGo: prebuilt native library via purego
+	_ "github.com/liustack/sqlite" // registers the "sqlite" driver
 	es "github.com/tigawanna/locally-first/packages/event-sourced-go"
 )
 ```
 
-`modernc.org/sqlite` also works; the test suite runs on both.
+`modernc.org/sqlite` also works; the test suite runs on both. Both register
+the name `"sqlite"`, so a program links only one of them. An app that needs a
+liustack option (such as `vec.Option()` for vector functions) opens its own
+pool with `sqlite.Open(path, opts...)` and passes it to `es.NewDB`, since
+`OpenSQLPool` only knows a driver by name.
 
 ## Quick start
 
@@ -39,7 +44,7 @@ ctx := context.Background()
 
 // The app owns the pool and the migrations.
 pool, err := es.OpenSQLPool(es.ConnOptions{
-	Driver:  "turso",
+	Driver:  "sqlite",
 	DSN:     filepath.Join(dataDir, "app.db"),
 	Pragmas: []string{"PRAGMA foreign_keys = ON"},
 })
@@ -210,21 +215,20 @@ Events.On("es:change", (c) => queryClient.invalidateQueries({ queryKey: [c.colle
 
 Open the engine during startup; cancel the app context before `engine.Close()`.
 
-## Turso notes
+## Portable SQL
 
-The `tursogo` driver needs no CGo but loads a prebuilt native library at first
-open. Its SQL has a few deliberate differences from SQLite that the engine
-accounts for (no `FILTER` clauses, no `WITHOUT ROWID` for writable tables, one
-active write statement per connection, PRAGMAs are per connection). See
-[PLAN.md §12](./PLAN.md#12-turso-database-findings-and-rules). One process owns
-the database file: mixing SQLite and Turso processes on the same file is
-unsupported.
+The engine's own SQL avoids `FILTER` clauses and `WITHOUT ROWID` tables, and
+fully consumes and closes every result set before the next write, so it also
+runs on engines stricter than SQLite (it was first built against Turso; see
+[PLAN.md §12](./PLAN.md#12-turso-database-findings-and-rules)).
+`schema_test.go` guards these rules. PRAGMAs are per connection, which is why
+`OpenSQLPool` applies them to each one.
 
 ## Testing
 
 ```bash
 go test ./...                 # modernc.org/sqlite
-go test -tags turso ./...     # turso.tech/database/tursogo
+go test -tags liustack ./...  # github.com/liustack/sqlite
 go test -race ./...
 ```
 

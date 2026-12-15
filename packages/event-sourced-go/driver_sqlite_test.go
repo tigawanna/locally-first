@@ -1,4 +1,4 @@
-//go:build !turso
+//go:build !liustack
 
 package eventsourced
 
