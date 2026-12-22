@@ -5,12 +5,14 @@ import { makeTodo, openTodoDb } from "../helpers/node-db";
 describe("compactOnWrite", () => {
   it("folds twenty updates into the unsynced insert", async () => {
     const db = await openTodoDb();
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
     const created = [...db.collections.outbox.state.values()][0]!;
     for (let step = 1; step <= 20; step++) {
-      await db.collections.todos.update("t1", (draft) => {
-        draft.title = `Task ${step}`;
-      }).isPersisted.promise;
+      await db.collections.todos
+        .update("t1", (draft) => {
+          draft.title = `Task ${step}`;
+        })
+        .when("settled");
     }
 
     const events = [...db.collections.outbox.state.values()];
@@ -31,10 +33,12 @@ describe("compactOnWrite", () => {
 
   it("keeps each update when compactOnWrite is off", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
 
     const events = [...db.collections.outbox.state.values()].sort(
       (a, b) => a.localSeq - b.localSeq,
@@ -45,18 +49,24 @@ describe("compactOnWrite", () => {
 
   it("folds later edits into one update once the insert has synced", async () => {
     const db = await openTodoDb();
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
     const created = [...db.collections.outbox.state.values()][0]!;
-    await db.collections.outbox.update(created.eventId, (draft) => {
-      draft.sync = true;
-    }).isPersisted.promise;
+    await db.collections.outbox
+      .update(created.eventId, (draft) => {
+        draft.sync = true;
+      })
+      .when("settled");
 
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Once";
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Twice";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Once";
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Twice";
+      })
+      .when("settled");
 
     const pending = [...db.collections.outbox.state.values()].filter((event) => !event.sync);
     expect(pending).toHaveLength(1);
@@ -72,13 +82,17 @@ describe("compactOnWrite", () => {
 describe("compact", () => {
   it("folds an outbox that was written with compactOnWrite off", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Once";
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Twice";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Once";
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Twice";
+      })
+      .when("settled");
 
     const result = await db.compact();
     expect(result).toEqual({ compacted: 1, removed: 2, deferred: false });
@@ -95,12 +109,14 @@ describe("compact", () => {
 
   it("folds a recreated row without swallowing the earlier delete", async () => {
     const db = await openTodoDb();
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.delete("t1").isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("t1", "Reborn")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Reborn 2";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos.delete("t1").when("settled");
+    await db.collections.todos.insert(makeTodo("t1", "Reborn")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Reborn 2";
+      })
+      .when("settled");
 
     const events = [...db.collections.outbox.state.values()].sort(
       (a, b) => a.localSeq - b.localSeq,
@@ -114,14 +130,18 @@ describe("compact", () => {
 
   it("leaves a chain the server has already accepted", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
     for (const event of db.collections.outbox.state.values()) {
-      await db.collections.outbox.update(event.eventId, (draft) => {
-        draft.sync = true;
-      }).isPersisted.promise;
+      await db.collections.outbox
+        .update(event.eventId, (draft) => {
+          draft.sync = true;
+        })
+        .when("settled");
     }
 
     const result = await db.compact();
@@ -133,17 +153,23 @@ describe("compact", () => {
 
   it("folds only the unsynced tail onto a synced insert", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
     const created = [...db.collections.outbox.state.values()][0]!;
-    await db.collections.outbox.update(created.eventId, (draft) => {
-      draft.sync = true;
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Once";
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Twice";
-    }).isPersisted.promise;
+    await db.collections.outbox
+      .update(created.eventId, (draft) => {
+        draft.sync = true;
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Once";
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Twice";
+      })
+      .when("settled");
 
     const result = await db.compact();
     expect(result).toEqual({ compacted: 1, removed: 1, deferred: false });
@@ -163,11 +189,13 @@ describe("compact", () => {
 
   it("drops a life the server never saw", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
-    await db.collections.todos.delete("t1").isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
+    await db.collections.todos.delete("t1").when("settled");
 
     const result = await db.compact();
     expect(result).toEqual({ compacted: 0, removed: 3, deferred: false });
@@ -176,15 +204,19 @@ describe("compact", () => {
 
   it("keeps the synced insert and one delete after later edits", async () => {
     const db = await openTodoDb({ compactOnWrite: false });
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
     const created = [...db.collections.outbox.state.values()][0]!;
-    await db.collections.outbox.update(created.eventId, (draft) => {
-      draft.sync = true;
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
-    await db.collections.todos.delete("t1").isPersisted.promise;
+    await db.collections.outbox
+      .update(created.eventId, (draft) => {
+        draft.sync = true;
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
+    await db.collections.todos.delete("t1").when("settled");
 
     const result = await db.compact();
     expect(result).toEqual({ compacted: 1, removed: 1, deferred: false });
@@ -203,18 +235,22 @@ describe("compact", () => {
 
   it("keeps a folded edit in the transaction it already shared", async () => {
     const db = await openTodoDb();
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("t2", "Other")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos.insert(makeTodo("t2", "Other")).when("settled");
     const [first, second] = [...db.collections.outbox.state.values()].sort(
       (a, b) => a.localSeq - b.localSeq,
     );
-    await db.collections.outbox.update(second!.eventId, (draft) => {
-      draft.txId = first!.txId;
-    }).isPersisted.promise;
+    await db.collections.outbox
+      .update(second!.eventId, (draft) => {
+        draft.txId = first!.txId;
+      })
+      .when("settled");
 
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
 
     const events = [...db.collections.outbox.state.values()].sort(
       (a, b) => a.localSeq - b.localSeq,
@@ -252,10 +288,12 @@ describe("compaction and push", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
     await db.sync();
 
     expect(seen).toHaveLength(1);
@@ -288,12 +326,14 @@ describe("compaction and push", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "Task")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Task")).when("settled");
     const syncing = db.sync();
     await pushStarted;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "Edited";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "Edited";
+      })
+      .when("settled");
     release();
     await syncing;
 

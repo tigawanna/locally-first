@@ -127,11 +127,11 @@ export async function deadLetter(
   };
 
   if (!deadletter.has(entry.eventId)) {
-    await deadletter.insert(record).isPersisted.promise;
+    await deadletter.insert(record).when("settled");
   }
 
   if (outbox.has(entry.eventId)) {
-    await outbox.delete(entry.eventId).isPersisted.promise;
+    await outbox.delete(entry.eventId).when("settled");
   }
 
   if (reason === "conflict" && rowversions) {
@@ -415,15 +415,17 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
         for (const entry of group.entries) {
           const attemptCount = (entry.attemptCount ?? 0) + 1;
 
-          await outbox.update(entry.eventId, (draft) => {
-            draft.syncStatus = "pending";
-            draft.attemptCount = attemptCount;
-            draft.lastAttemptAt = now;
-            draft.nextAttemptAt = null;
-            draft.lastError = null;
-            draft.lastErrorCode = null;
-            draft.retryable = null;
-          }).isPersisted.promise;
+          await outbox
+            .update(entry.eventId, (draft) => {
+              draft.syncStatus = "pending";
+              draft.attemptCount = attemptCount;
+              draft.lastAttemptAt = now;
+              draft.nextAttemptAt = null;
+              draft.lastError = null;
+              draft.lastErrorCode = null;
+              draft.retryable = null;
+            })
+            .when("settled");
 
           attempted.push({ ...entry, attemptCount });
         }
@@ -485,15 +487,17 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
           const entry = attempted.find((row) => row.eventId === confirmation.eventId);
           if (!entry || !outbox.has(confirmation.eventId)) continue;
 
-          await outbox.update(confirmation.eventId, (draft) => {
-            draft.sync = true;
-            draft.syncStatus = "synced";
-            draft.globalSeq = confirmation.globalSeq;
-            draft.nextAttemptAt = null;
-            draft.lastError = null;
-            draft.lastErrorCode = null;
-            draft.retryable = null;
-          }).isPersisted.promise;
+          await outbox
+            .update(confirmation.eventId, (draft) => {
+              draft.sync = true;
+              draft.syncStatus = "synced";
+              draft.globalSeq = confirmation.globalSeq;
+              draft.nextAttemptAt = null;
+              draft.lastError = null;
+              draft.lastErrorCode = null;
+              draft.retryable = null;
+            })
+            .when("settled");
 
           // A remote event may have been applied while this push was in
           // flight. Re-apply the confirmed local event only when it is at least
@@ -614,14 +618,16 @@ async function handleFailure(
 
   const delay = backoffDelay(entry.attemptCount, retry);
 
-  await outbox.update(entry.eventId, (draft) => {
-    draft.sync = false;
-    draft.syncStatus = "failed";
-    draft.retryable = true;
-    draft.lastError = failure.message;
-    draft.lastErrorCode = code;
-    draft.nextAttemptAt = now + delay;
-  }).isPersisted.promise;
+  await outbox
+    .update(entry.eventId, (draft) => {
+      draft.sync = false;
+      draft.syncStatus = "failed";
+      draft.retryable = true;
+      draft.lastError = failure.message;
+      draft.lastErrorCode = code;
+      draft.nextAttemptAt = now + delay;
+    })
+    .when("settled");
 
   log.warn("push retry scheduled", {
     eventId: entry.eventId,
@@ -665,15 +671,17 @@ async function backoffBatch(
     // optimistic attempt increment and keep the event retryable indefinitely.
     const attemptCount = Math.max(0, entry.attemptCount - 1);
     const delay = backoffDelay(Math.max(1, entry.attemptCount), args.retry);
-    await args.outbox.update(entry.eventId, (draft) => {
-      draft.sync = false;
-      draft.syncStatus = "failed";
-      draft.attemptCount = attemptCount;
-      draft.retryable = true;
-      draft.lastError = message;
-      draft.lastErrorCode = null;
-      draft.nextAttemptAt = args.now + delay;
-    }).isPersisted.promise;
+    await args.outbox
+      .update(entry.eventId, (draft) => {
+        draft.sync = false;
+        draft.syncStatus = "failed";
+        draft.attemptCount = attemptCount;
+        draft.retryable = true;
+        draft.lastError = message;
+        draft.lastErrorCode = null;
+        draft.nextAttemptAt = args.now + delay;
+      })
+      .when("settled");
 
     args.log.warn("push transport unavailable; retry budget preserved", {
       eventId: entry.eventId,

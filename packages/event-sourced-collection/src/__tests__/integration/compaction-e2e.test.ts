@@ -51,7 +51,7 @@ describe("compaction at scale", () => {
     const db = await openTodoDb({ compactOnWrite: false, sync: backend });
     const ids = Array.from({ length: ROW_COUNT }, (_, index) => `t${index}`);
 
-    await db.collections.todos.insert(ids.map((id) => makeTodo(id, "initial"))).isPersisted.promise;
+    await db.collections.todos.insert(ids.map((id) => makeTodo(id, "initial"))).when("settled");
     await db.sync();
 
     const inserts = [...db.collections.outbox.state.values()];
@@ -80,7 +80,7 @@ describe("compaction at scale", () => {
         );
       }
     }
-    await db.collections.outbox.insert(noise).isPersisted.promise;
+    await db.collections.outbox.insert(noise).when("settled");
 
     const before = [...db.collections.outbox.state.values()];
     expect(before).toHaveLength(EXPECTED_EVENT_COUNT);

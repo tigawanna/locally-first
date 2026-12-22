@@ -92,7 +92,7 @@ describe("createBrowserEventSourcedDB", () => {
       expect(database.collections.outbox).toBeDefined();
       expect(database.collections.inbox).toBeDefined();
 
-      await db.collections.todos.insert(makeTodo("t1", "A")).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo("t1", "A")).when("settled");
       expect(db.collections.todos.get("t1")).toMatchObject({ id: "t1", title: "A" });
     });
   });

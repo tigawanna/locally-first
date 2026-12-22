@@ -34,7 +34,7 @@ describe("reliability regressions", () => {
     };
 
     await expect(
-      db.collections.todos.insert([makeTodo("t1"), makeTodo("t2")]).isPersisted.promise,
+      db.collections.todos.insert([makeTodo("t1"), makeTodo("t2")]).when("settled"),
     ).rejects.toThrow(/disk full/);
 
     expect(db.collections.todos.get("t1")).toBeUndefined();
@@ -45,7 +45,7 @@ describe("reliability regressions", () => {
   it("restores the prior outbox chain when a folded domain write rolls back", async () => {
     const backend = createMockSyncBackend();
     let failStateWrite = false;
-    const failingPersistence: PersistedCollectionOptionsFn = (options) => {
+    const failingPersistence = ((options: Parameters<PersistedCollectionOptionsFn>[0]) => {
       const original = options.onUpdate;
       return persistedCollectionOptions({
         ...options,
@@ -54,7 +54,7 @@ describe("reliability regressions", () => {
           if (failStateWrite && options.id === "todos") throw new Error("state disk full");
         },
       });
-    };
+    }) as PersistedCollectionOptionsFn;
     const db = await openEventSourcedDb<TodoDefs>({
       collections: { todos: { getKey: (todo: { id: string }) => todo.id } },
       compactOnWrite: true,
@@ -62,12 +62,14 @@ describe("reliability regressions", () => {
       sync: backend,
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     failStateWrite = true;
     await expect(
-      db.collections.todos.update("t1", (draft) => {
-        draft.title = "rolled-back";
-      }).isPersisted.promise,
+      db.collections.todos
+        .update("t1", (draft) => {
+          draft.title = "rolled-back";
+        })
+        .when("settled"),
     ).rejects.toThrow(/state disk full/);
 
     await db.sync();
@@ -80,18 +82,20 @@ describe("reliability regressions", () => {
   it("keeps a prepared local event when a newer server event overwrote the row", async () => {
     const backend = createMockSyncBackend();
     const db = await openTodoDb({ sync: backend });
-    await db.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     await db.sync();
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "local";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "local";
+      })
+      .when("settled");
 
     const remote = backend.seed({
       collectionId: "todos",
       key: "t1",
       payload: makeTodo("t1", "remote"),
     });
-    await db.collections.inbox.insert(toInboxEntry(remote, false)).isPersisted.promise;
+    await db.collections.inbox.insert(toInboxEntry(remote, false)).when("settled");
     await db.collections.todos.utils.acceptMutations({
       mutations: [
         {
@@ -143,15 +147,17 @@ describe("reliability regressions", () => {
     };
     const { sqlite, filePath } = openTempSqlite();
     const a = await openTodoDbOnSqlite(sqlite, { clientId: "a", sync });
-    await a.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await a.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     const originalId = [...a.collections.outbox.state.keys()][0]!;
     const b = await openTodoDbOnSqlite(new Database(filePath), { clientId: "b", sync });
 
     const syncing = a.sync();
     await pushStarted;
-    await b.collections.todos.update("t1", (draft) => {
-      draft.title = "new";
-    }).isPersisted.promise;
+    await b.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "new";
+      })
+      .when("settled");
     const foldedId = [...b.collections.outbox.state.keys()][0]!;
     expect(foldedId).not.toBe(originalId);
 
@@ -179,14 +185,18 @@ describe("reliability regressions", () => {
       sync: backend,
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     await db.sync();
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "v2";
-    }).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "v3";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "v2";
+      })
+      .when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "v3";
+      })
+      .when("settled");
 
     await db.sync();
     expect(backend.events.map((event) => event.payload.title)).toEqual(["base"]);
@@ -203,7 +213,7 @@ describe("reliability regressions", () => {
       retry: { maxAttempts: 2, baseDelayMs: 0 },
       sync: backend,
     });
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     for (let round = 0; round < 5; round++) await db.sync();
 
@@ -225,17 +235,21 @@ describe("reliability regressions", () => {
     });
     const db = await openTodoDb({ compactOnWrite: false, sync: backend });
 
-    await db.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     await db.sync();
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "old";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "old";
+      })
+      .when("settled");
     await db.sync();
     const deadLetterId = [...db.collections.deadletter.state.keys()][0]!;
 
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "new";
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "new";
+      })
+      .when("settled");
     await db.sync();
 
     expect(await db.retryDeadLetter(deadLetterId)).toBe(1);
@@ -263,7 +277,7 @@ describe("reliability regressions", () => {
     const backend = createMockSyncBackend({ backendId: "one" });
     const { sqlite, filePath } = openTempSqlite();
     const first = await openTodoDbOnSqlite(sqlite, { sync: backend });
-    await first.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await first.collections.todos.insert(makeTodo("t1")).when("settled");
     await first.sync();
     first.dispose();
     sqlite.close();
@@ -307,10 +321,12 @@ describe("reliability regressions", () => {
     });
 
     const db = await handle.ensureDb();
-    await db.collections.todos.insert(makeTodo("t1", "before")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "after";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "before")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "after";
+      })
+      .when("settled");
     await db.sync();
 
     expect(pushed.map((event) => event.type)).toEqual(["insert", "update"]);
@@ -347,7 +363,7 @@ describe("reliability regressions", () => {
       retry: { maxAttempts: 1 },
       createCollection: createRejectingCollectionFactory(() => "constraint violation"),
     });
-    await db.collections.inbox.insert(toInboxEntry(poison, false)).isPersisted.promise;
+    await db.collections.inbox.insert(toInboxEntry(poison, false)).when("settled");
 
     const result = await db.manualSync();
 
@@ -374,7 +390,7 @@ describe("reliability regressions", () => {
         pull: async () => ({ events: [], cursor: "0", hasMore: false }),
       },
     });
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     const controller = new AbortController();
     const syncing = db.sync({ signal: controller.signal });

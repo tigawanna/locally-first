@@ -71,8 +71,8 @@ describe("localOnly collections", () => {
       },
     });
 
-    await db.collections.drafts.insert({ id: "d1", body: "local" }).isPersisted.promise;
-    await db.collections.todos.insert({ id: "t1" }).isPersisted.promise;
+    await db.collections.drafts.insert({ id: "d1", body: "local" }).when("settled");
+    await db.collections.todos.insert({ id: "t1" }).when("settled");
     expect([...db.collections.outbox.state.values()].map((row) => row.collectionId)).toEqual([
       "todos",
     ]);
@@ -99,7 +99,7 @@ describe("push limits", () => {
     });
 
     for (let i = 0; i < 8; i++) {
-      await db.collections.todos.insert(makeTodo(`t${i}`)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(`t${i}`)).when("settled");
     }
 
     const result = await db.sync();
@@ -127,7 +127,7 @@ describe("push limits", () => {
       maxPushBytes: null,
     });
     for (let i = 0; i < 5; i++) {
-      await db.collections.todos.insert(makeTodo(`t${i}`)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(`t${i}`)).when("settled");
     }
     await db.sync();
 
@@ -151,7 +151,7 @@ describe("push limits", () => {
     });
 
     for (let i = 0; i < 12; i++) {
-      await db.collections.todos.insert(makeTodo(`t${i}`, "x".repeat(300))).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(`t${i}`, "x".repeat(300))).when("settled");
     }
 
     const result = await db.sync();
@@ -174,9 +174,9 @@ describe("push limits", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("small")).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("huge", "x".repeat(5_000))).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("after")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("small")).when("settled");
+    await db.collections.todos.insert(makeTodo("huge", "x".repeat(5_000))).when("settled");
+    await db.collections.todos.insert(makeTodo("after")).when("settled");
 
     const result = await db.sync();
 
@@ -202,7 +202,7 @@ describe("push limits", () => {
     });
 
     for (const id of ["a", "b", "huge", "c"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
 
     const result = await db.sync();
@@ -229,7 +229,7 @@ describe("push limits", () => {
     });
 
     for (const id of ["a", "b", "c", "d"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
 
     await db.sync();
@@ -255,7 +255,7 @@ describe("push limits", () => {
     });
 
     for (const id of ["a", "b", "c", "d"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
 
     const result = await db.sync();

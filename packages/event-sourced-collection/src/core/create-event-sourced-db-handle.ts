@@ -29,7 +29,7 @@ type CollectionDefConstraint = {
  * })
  *
  * await ensureDb()
- * await db.collections.todos.insert({ id: "t1" }).isPersisted.promise
+ * await db.collections.todos.insert({ id: "t1" }).when("settled")
  * await close()
  * ```
  */

@@ -72,20 +72,24 @@ export async function journalOutboxReplacement(
   if (existing) {
     const merged = new Map(existing.replaced.map((entry) => [entry.eventId, entry]));
     for (const entry of replaced) merged.set(entry.eventId, entry);
-    await journal.update(id, (draft) => {
-      draft.replacement = replacement;
-      draft.replaced = [...merged.values()];
-      draft.createdAt = now;
-    }).isPersisted.promise;
+    await journal
+      .update(id, (draft) => {
+        draft.replacement = replacement;
+        draft.replaced = [...merged.values()];
+        draft.createdAt = now;
+      })
+      .when("settled");
     return;
   }
 
-  await journal.insert({
-    id,
-    replacement,
-    replaced: [...replaced],
-    createdAt: now,
-  }).isPersisted.promise;
+  await journal
+    .insert({
+      id,
+      replacement,
+      replaced: [...replaced],
+      createdAt: now,
+    })
+    .when("settled");
 }
 
 async function restoreMissing(
@@ -140,7 +144,7 @@ export async function recoverOutbox(input: {
       discarded++;
     }
 
-    await journal.delete(record.id).isPersisted.promise;
+    await journal.delete(record.id).when("settled");
     journalsCompleted++;
   }
 

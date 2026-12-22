@@ -167,7 +167,7 @@ export async function pullInbox(args: PullArgs): Promise<PullOutcome> {
         }
         if (outcome.status === "failed") {
           if (!inbox.has(event.eventId)) {
-            await inbox.insert(toInboxEntry(event, false)).isPersisted.promise;
+            await inbox.insert(toInboxEntry(event, false)).when("settled");
           }
           const resolution = await handleReplayFailure(
             context,
@@ -195,7 +195,7 @@ export async function pullInbox(args: PullArgs): Promise<PullOutcome> {
       }
 
       if (!existing) {
-        await inbox.insert(toInboxEntry(event, false)).isPersisted.promise;
+        await inbox.insert(toInboxEntry(event, false)).when("settled");
         log.debug("inbox entry inserted", {
           eventId: event.eventId,
           globalSeq: event.globalSeq,
@@ -296,7 +296,7 @@ async function clearMaterializedState(args: PullArgs): Promise<void> {
   }
 
   for (const id of args.context.rowversions.state.keys()) {
-    await args.context.rowversions.delete(id).isPersisted.promise;
+    await args.context.rowversions.delete(id).when("settled");
   }
 }
 
@@ -341,7 +341,7 @@ async function reconcileBackendIdentity(
   });
 
   for (const entry of inbox.state.values()) {
-    await inbox.delete(entry.eventId).isPersisted.promise;
+    await inbox.delete(entry.eventId).when("settled");
   }
 
   // A cursor reset alone cannot remove rows that existed only in the old
@@ -376,17 +376,19 @@ async function requeueSyncedOutbox(
 
   for (const entry of synced) {
     if (localOnlyIds.has(entry.collectionId)) continue;
-    await outbox.update(entry.eventId, (draft) => {
-      draft.sync = false;
-      draft.syncStatus = "pending";
-      draft.globalSeq = null;
-      draft.baseVersion = null;
-      draft.attemptCount = 0;
-      draft.nextAttemptAt = null;
-      draft.lastError = null;
-      draft.lastErrorCode = null;
-      draft.retryable = null;
-    }).isPersisted.promise;
+    await outbox
+      .update(entry.eventId, (draft) => {
+        draft.sync = false;
+        draft.syncStatus = "pending";
+        draft.globalSeq = null;
+        draft.baseVersion = null;
+        draft.attemptCount = 0;
+        draft.nextAttemptAt = null;
+        draft.lastError = null;
+        draft.lastErrorCode = null;
+        draft.retryable = null;
+      })
+      .when("settled");
     requeued++;
   }
 
@@ -427,15 +429,17 @@ async function markInboxEventResolved(
   const existing = inbox.get(event.eventId);
 
   if (!existing) {
-    await inbox.insert(toInboxEntry(event, true)).isPersisted.promise;
+    await inbox.insert(toInboxEntry(event, true)).when("settled");
     return;
   }
 
   if (!existing.sync || existing.globalSeq !== event.globalSeq) {
-    await inbox.update(event.eventId, (draft) => {
-      draft.globalSeq = event.globalSeq;
-      draft.sync = true;
-    }).isPersisted.promise;
+    await inbox
+      .update(event.eventId, (draft) => {
+        draft.globalSeq = event.globalSeq;
+        draft.sync = true;
+      })
+      .when("settled");
   }
 }
 

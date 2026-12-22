@@ -84,7 +84,7 @@ export function createMaintenance(
       for (const entry of targets) {
         if ((entry.direction ?? "outbound") === "inbound") {
           await requeueInboundDeadLetter(inbox, entry);
-          await deadletter.delete(entry.eventId).isPersisted.promise;
+          await deadletter.delete(entry.eventId).when("settled");
           inboundRequeued++;
           cleared++;
           continue;
@@ -94,7 +94,7 @@ export function createMaintenance(
           replayContext.localOnlyIds.has(entry.collectionId) ||
           isSupersededOutboundDeadLetter(entry, outbox, rowversions, targets)
         ) {
-          await deadletter.delete(entry.eventId).isPersisted.promise;
+          await deadletter.delete(entry.eventId).when("settled");
           cleared++;
           log.info("discarded superseded outbound dead letter", {
             eventId: entry.eventId,
@@ -158,7 +158,7 @@ export function createMaintenance(
           if (!entry) continue;
 
           if (deadletter.has(entry.eventId)) {
-            await deadletter.delete(entry.eventId).isPersisted.promise;
+            await deadletter.delete(entry.eventId).when("settled");
           }
 
           const head = rowversions.get(rowVersionId(entry.collectionId, entry.key));
@@ -192,12 +192,14 @@ export function createMaintenance(
           const code = failure?.code ?? null;
 
           if (deadletter.has(entry.eventId)) {
-            await deadletter.update(entry.eventId, (draft) => {
-              draft.attemptCount = (draft.attemptCount ?? 0) + 1;
-              draft.message = message;
-              draft.code = code;
-              draft.failedAt = now;
-            }).isPersisted.promise;
+            await deadletter
+              .update(entry.eventId, (draft) => {
+                draft.attemptCount = (draft.attemptCount ?? 0) + 1;
+                draft.message = message;
+                draft.code = code;
+                draft.failedAt = now;
+              })
+              .when("settled");
           }
         }
 
@@ -223,7 +225,7 @@ export function createMaintenance(
       const targets = selectDeadLetters(deadletter, eventId);
 
       for (const entry of targets) {
-        await deadletter.delete(entry.eventId).isPersisted.promise;
+        await deadletter.delete(entry.eventId).when("settled");
       }
 
       log.info("dead-letter events discarded", { count: targets.length });
@@ -247,11 +249,11 @@ export function createMaintenance(
       const inboxTargets = trimKeepLast(await syncedInboxBefore(inbox, cutoff), keepLast);
 
       for (const entry of outboxTargets) {
-        await outbox.delete(entry.eventId).isPersisted.promise;
+        await outbox.delete(entry.eventId).when("settled");
       }
 
       for (const entry of inboxTargets) {
-        await inbox.delete(entry.eventId).isPersisted.promise;
+        await inbox.delete(entry.eventId).when("settled");
       }
 
       log.info("pruned synced events", {
@@ -311,25 +313,27 @@ export function createMaintenance(
 
         for (const meta of [outbox, inbox, deadletter, journal] as const) {
           for (const eventId of meta.state.keys()) {
-            await meta.delete(eventId).isPersisted.promise;
+            await meta.delete(eventId).when("settled");
           }
         }
         for (const id of rowversions.state.keys()) {
-          await rowversions.delete(id).isPersisted.promise;
+          await rowversions.delete(id).when("settled");
         }
 
         // Pulled events are skipped when their clientId is ours. A fresh id
         // makes this device's own history replay like anyone else's.
         clientId.value = generateEventId();
         await ensureSyncMeta(syncmeta);
-        await syncmeta.update(SYNCMETA_KEY, (draft) => {
-          draft.clientId = clientId.value;
-          draft.pullCursor = 0;
-          draft.lastError = null;
-          // Re-recorded on the next pull, so a reset is how a "fail" client
-          // accepts a rebuilt backend.
-          draft.backendId = null;
-        }).isPersisted.promise;
+        await syncmeta
+          .update(SYNCMETA_KEY, (draft) => {
+            draft.clientId = clientId.value;
+            draft.pullCursor = 0;
+            draft.lastError = null;
+            // Re-recorded on the next pull, so a reset is how a "fail" client
+            // accepts a rebuilt backend.
+            draft.backendId = null;
+          })
+          .when("settled");
 
         log.warn("local replica reset", {
           removedRows,

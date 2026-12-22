@@ -64,7 +64,7 @@ export type NodeEventSourcedDBConfig<TDefs extends Record<string, CollectionDefC
  * })
  *
  * await ensureDb()
- * await db.collections.todos.insert({ id: "t1", title: "Hi" }).isPersisted.promise
+ * await db.collections.todos.insert({ id: "t1", title: "Hi" }).when("settled")
  * await db.sync()
  * await close()
  * ```

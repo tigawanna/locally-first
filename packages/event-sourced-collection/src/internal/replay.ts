@@ -32,14 +32,16 @@ export async function recordRowVersion(
   const id = rowVersionId(collectionId, key);
 
   if (rowversions.has(id)) {
-    await rowversions.update(id, (draft) => {
-      draft.version = version;
-      draft.globalSeq = globalSeq;
-    }).isPersisted.promise;
+    await rowversions
+      .update(id, (draft) => {
+        draft.version = version;
+        draft.globalSeq = globalSeq;
+      })
+      .when("settled");
     return;
   }
 
-  await rowversions.insert({ id, collectionId, key, version, globalSeq }).isPersisted.promise;
+  await rowversions.insert({ id, collectionId, key, version, globalSeq }).when("settled");
 }
 
 export function readRowVersion(
@@ -66,7 +68,7 @@ export async function restoreRowVersionIfHead(
   if (rowversions.get(id)?.version !== expectedVersion) return;
 
   if (baseVersion === null) {
-    await rowversions.delete(id).isPersisted.promise;
+    await rowversions.delete(id).when("settled");
     return;
   }
 
@@ -302,10 +304,12 @@ export async function handleReplayFailure(
   const attemptCount = (existing?.attemptCount ?? 0) + 1;
 
   if (existing) {
-    await inbox.update(event.eventId, (draft) => {
-      draft.attemptCount = attemptCount;
-      draft.lastError = error.message;
-    }).isPersisted.promise;
+    await inbox
+      .update(event.eventId, (draft) => {
+        draft.attemptCount = attemptCount;
+        draft.lastError = error.message;
+      })
+      .when("settled");
   }
 
   if (attemptCount < maxReplayAttempts) {
@@ -344,7 +348,7 @@ export async function handleReplayFailure(
       failedAt: now,
     };
 
-    await deadletter.insert(record).isPersisted.promise;
+    await deadletter.insert(record).when("settled");
     context.emit("onDeadLetter", record);
   }
 
@@ -371,11 +375,13 @@ export async function resolveInboxEntry(
   eventId: string,
   outcome: Extract<ReplayOutcome, { status: "applied" | "skipped" }>,
 ): Promise<void> {
-  await inbox.update(eventId, (draft) => {
-    draft.sync = true;
-    draft.skipped = outcome.status === "skipped";
-    draft.skipReason = outcome.status === "skipped" ? outcome.reason : null;
-  }).isPersisted.promise;
+  await inbox
+    .update(eventId, (draft) => {
+      draft.sync = true;
+      draft.skipped = outcome.status === "skipped";
+      draft.skipReason = outcome.status === "skipped" ? outcome.reason : null;
+    })
+    .when("settled");
 }
 
 export async function replayInbox(

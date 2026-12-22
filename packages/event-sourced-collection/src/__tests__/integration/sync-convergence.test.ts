@@ -54,12 +54,14 @@ describe("cross-device convergence", () => {
     const b = await createDb(backend, { clientId: "b", compactOnWrite: false });
 
     for (let index = 0; index < 10; index++) {
-      await a.collections.todos.insert(makeTodo(`t${index}`)).isPersisted.promise;
+      await a.collections.todos.insert(makeTodo(`t${index}`)).when("settled");
     }
-    await a.collections.todos.update("t3", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
-    await a.collections.todos.delete("t7").isPersisted.promise;
+    await a.collections.todos
+      .update("t3", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
+    await a.collections.todos.delete("t7").when("settled");
 
     const pushResult = await a.sync();
     const pullResult = await b.sync();
@@ -81,8 +83,8 @@ describe("cross-device convergence", () => {
     const a = await createDb(backend, { clientId: "a" });
     const b = await createDb(backend, { clientId: "b" });
 
-    await a.collections.todos.insert(makeTodo("from-a")).isPersisted.promise;
-    await b.collections.todos.insert(makeTodo("from-b")).isPersisted.promise;
+    await a.collections.todos.insert(makeTodo("from-a")).when("settled");
+    await b.collections.todos.insert(makeTodo("from-b")).when("settled");
 
     await a.sync();
     await b.sync();
@@ -106,10 +108,12 @@ describe("cross-device convergence", () => {
       compactOnWrite: false,
     });
 
-    await a.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
-    await a.collections.todos.update("t1", (draft) => {
-      draft.title = "updated";
-    }).isPersisted.promise;
+    await a.collections.todos.insert(makeTodo("t1")).when("settled");
+    await a.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "updated";
+      })
+      .when("settled");
     await a.sync();
     await b.sync();
 
@@ -154,15 +158,17 @@ describe("cross-device convergence", () => {
       const action = random(4);
 
       if (action === 0 || owned.length === 0) {
-        await device.collections.todos.insert(makeTodo(`${prefix}${nextId++}`)).isPersisted.promise;
+        await device.collections.todos.insert(makeTodo(`${prefix}${nextId++}`)).when("settled");
       } else if (action === 1) {
         const target = owned[random(owned.length)]!;
-        await device.collections.todos.update(target.id, (draft) => {
-          draft.title = `${target.title}+${round}`;
-        }).isPersisted.promise;
+        await device.collections.todos
+          .update(target.id, (draft) => {
+            draft.title = `${target.title}+${round}`;
+          })
+          .when("settled");
       } else if (action === 2) {
         const target = owned[random(owned.length)]!;
-        await device.collections.todos.delete(target.id).isPersisted.promise;
+        await device.collections.todos.delete(target.id).when("settled");
       } else {
         await device.sync();
       }
@@ -192,16 +198,20 @@ describe("cross-device convergence", () => {
     const a = await createDb(backend, { clientId: "a" });
     const b = await createDb(backend, { clientId: "b" });
 
-    await a.collections.todos.insert(makeTodo("t1", "base")).isPersisted.promise;
+    await a.collections.todos.insert(makeTodo("t1", "base")).when("settled");
     await a.sync();
     await b.sync();
 
-    await a.collections.todos.update("t1", (draft) => {
-      draft.title = "from-a";
-    }).isPersisted.promise;
-    await b.collections.todos.update("t1", (draft) => {
-      draft.title = "from-b";
-    }).isPersisted.promise;
+    await a.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "from-a";
+      })
+      .when("settled");
+    await b.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "from-b";
+      })
+      .when("settled");
 
     for (let round = 0; round < 2; round++) {
       await a.sync();
@@ -222,13 +232,13 @@ describe("client identity", () => {
     const backend = createMockSyncBackend();
 
     const first = await openTodoDbOnSqlite(sqlite, { sync: backend });
-    await first.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await first.collections.todos.insert(makeTodo("t1")).when("settled");
     const authored = [...first.collections.outbox.state.values()][0]!.clientId;
     first.dispose();
     sqlite.close();
 
     const second = await openTodoDbOnSqlite(new Database(filePath), { sync: backend });
-    await second.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await second.collections.todos.insert(makeTodo("t2")).when("settled");
     const reloaded = [...second.collections.outbox.state.values()].find(
       (entry) => entry.key === "t2",
     )!.clientId;
@@ -241,9 +251,9 @@ describe("client identity", () => {
     const backend = createMockSyncBackend();
 
     const first = await openTodoDbOnSqlite(sqlite, { sync: backend, pullOverlap: 1_000 });
-    await first.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await first.collections.todos.insert(makeTodo("t1")).when("settled");
     await first.sync();
-    await first.collections.todos.delete("t1").isPersisted.promise;
+    await first.collections.todos.delete("t1").when("settled");
     await first.sync();
     await first.pruneSyncedEvents();
     first.dispose();
@@ -253,7 +263,7 @@ describe("client identity", () => {
       sync: backend,
       pullOverlap: 1_000,
     });
-    await second.collections.todos.insert(makeTodo("t1", "recreated")).isPersisted.promise;
+    await second.collections.todos.insert(makeTodo("t1", "recreated")).when("settled");
 
     const result = await second.sync();
 
@@ -266,7 +276,7 @@ describe("client identity", () => {
     const backend = createMockSyncBackend();
 
     const first = await openTodoDbOnSqlite(sqlite, { sync: backend, clientId: "device-a" });
-    await first.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await first.collections.todos.insert(makeTodo("t1")).when("settled");
     expect([...first.collections.outbox.state.values()][0]?.clientId).toBe("device-a");
     first.dispose();
     sqlite.close();
@@ -275,7 +285,7 @@ describe("client identity", () => {
       sync: backend,
       clientId: "device-b",
     });
-    await second.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await second.collections.todos.insert(makeTodo("t2")).when("settled");
     const entry = [...second.collections.outbox.state.values()].find((row) => row.key === "t2");
 
     expect(entry?.clientId).toBe("device-b");
@@ -288,7 +298,7 @@ describe("backend reset recovery", () => {
     const db = await createDb(backend, { clientId: "a" });
 
     for (const id of ["t1", "t2", "t3"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
     await db.sync();
     expect(backend.events).toHaveLength(3);
@@ -309,7 +319,7 @@ describe("backend reset recovery", () => {
     const backend = createMockSyncBackend({ backendId: "one" });
     const a = await createDb(backend, { clientId: "a" });
 
-    await a.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await a.collections.todos.insert(makeTodo("t1")).when("settled");
     await a.sync();
 
     backend.reset();
@@ -327,7 +337,7 @@ describe("backend reset recovery", () => {
     const backend = createMockSyncBackend({ backendId: "one" });
     const db = await createDb(backend, { clientId: "a", backendMismatch: "ignore" });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     backend.reset();
@@ -436,9 +446,10 @@ describe("transaction batching", () => {
     const backend = createMockSyncBackend();
     const db = await createDb(backend, { clientId: "a", pushBatchSize: 2 });
 
-    await db.collections.todos.insert([makeTodo("a1"), makeTodo("a2"), makeTodo("a3")]).isPersisted
-      .promise;
-    await db.collections.todos.insert(makeTodo("b1")).isPersisted.promise;
+    await db.collections.todos
+      .insert([makeTodo("a1"), makeTodo("a2"), makeTodo("a3")])
+      .when("settled");
+    await db.collections.todos.insert(makeTodo("b1")).when("settled");
 
     await db.sync();
 
@@ -461,14 +472,14 @@ describe("local mutation durability", () => {
       throw new Error("disk full");
     };
 
-    await expect(db.collections.todos.insert(makeTodo("t1")).isPersisted.promise).rejects.toThrow(
+    await expect(db.collections.todos.insert(makeTodo("t1")).when("settled")).rejects.toThrow(
       /disk full/,
     );
 
     expect(db.collections.todos.get("t1")).toBeUndefined();
 
     outbox.utils.acceptMutations = originalAccept;
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     expect(db.collections.todos.get("t1")).toBeDefined();
     expect(db.collections.outbox.state.size).toBe(1);
   });

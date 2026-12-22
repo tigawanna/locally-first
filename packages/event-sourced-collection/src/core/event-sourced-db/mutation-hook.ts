@@ -37,9 +37,7 @@ export type MutationContext = {
 };
 
 /** Handler for `localOnly` collections: persist locally, author no event. */
-export async function noOutboxHook(): Promise<Record<string, unknown>> {
-  return {};
-}
+export async function noOutboxHook(): Promise<void> {}
 
 type StagedOutboxWrite = {
   deletes: OutboxEntry[];
@@ -63,7 +61,7 @@ export function createMutationHook(context: MutationContext) {
     log,
   } = context;
 
-  return (params: MutationHookParams): Promise<Record<string, unknown>> =>
+  return (params: MutationHookParams): Promise<void> =>
     outboxGate.run(async () => {
       const txId = generateEventId();
       const timestamp = Date.now();
@@ -197,7 +195,5 @@ export function createMutationHook(context: MutationContext) {
 
         emit("onMutation", outboxRow);
       }
-
-      return {};
     });
 }

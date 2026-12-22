@@ -17,7 +17,7 @@ describe("resetLocalReplica", () => {
     const backend = createMockSyncBackend({ backendId: "reset-test" });
     const db = await openTodoDb({ sync: backend });
 
-    await db.collections.todos.insert(makeTodo("mine", "Authored here")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("mine", "Authored here")).when("settled");
     backend.seed({ collectionId: "todos", key: "theirs", payload: makeTodo("theirs", "Remote") });
     await db.sync();
     expect(todoRows(db.collections.todos).map((row) => row.id)).toEqual(["mine", "theirs"]);
@@ -47,7 +47,7 @@ describe("resetLocalReplica", () => {
     const { sqlite } = openTempSqlite();
     const db = await openTodoDbOnSqlite(sqlite, { sync: backend });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
     await db.resetLocalReplica();
     db.dispose();
@@ -61,7 +61,7 @@ describe("resetLocalReplica", () => {
     const backend = createMockSyncBackend();
     const db = await openTodoDb({ sync: backend });
 
-    await db.collections.todos.insert(makeTodo("unsent")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("unsent")).when("settled");
 
     await expect(db.resetLocalReplica()).rejects.toBeInstanceOf(UnsyncedChangesError);
     expect(db.collections.todos.get("unsent")).toBeDefined();
@@ -103,8 +103,8 @@ describe("resetLocalReplica", () => {
       },
     });
 
-    await db.collections.todos.insert({ id: "t1" }).isPersisted.promise;
-    await db.collections.settings.insert({ id: "app" }).isPersisted.promise;
+    await db.collections.todos.insert({ id: "t1" }).when("settled");
+    await db.collections.settings.insert({ id: "app" }).when("settled");
     await db.sync();
 
     const result = await db.resetLocalReplica();

@@ -19,7 +19,7 @@ export function readSyncMeta(syncmeta: Collection<SyncMetaEntry, string>): SyncM
 
 export async function ensureSyncMeta(syncmeta: Collection<SyncMetaEntry, string>): Promise<void> {
   if (syncmeta.has(SYNCMETA_KEY)) return;
-  await syncmeta.insert({ ...EMPTY }).isPersisted.promise;
+  await syncmeta.insert({ ...EMPTY }).when("settled");
 }
 
 async function patch(
@@ -27,7 +27,7 @@ async function patch(
   apply: (draft: SyncMetaEntry) => void,
 ): Promise<void> {
   await ensureSyncMeta(syncmeta);
-  await syncmeta.update(SYNCMETA_KEY, apply).isPersisted.promise;
+  await syncmeta.update(SYNCMETA_KEY, apply).when("settled");
 }
 
 export function readBackendId(syncmeta: Collection<SyncMetaEntry, string>): string | null {

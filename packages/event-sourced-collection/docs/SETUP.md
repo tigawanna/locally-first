@@ -163,7 +163,7 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
 export async function ensureAppSettings(): Promise<AppDb> {
   const database = await ensureDb();
   if (!database.collections.settings.get(APP_SETTINGS_ID)) {
-    await database.collections.settings.insert(DEFAULT_APP_SETTINGS).isPersisted.promise;
+    await database.collections.settings.insert(DEFAULT_APP_SETTINGS).when("settled");
   }
   return database;
 }

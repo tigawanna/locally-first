@@ -11,17 +11,19 @@ describe("node event-sourced collection (sqlite)", () => {
 
     await handle.ensureDb();
 
-    await handle.db.collections.todos.insert(makeTodo("t1", "Write tests")).isPersisted.promise;
+    await handle.db.collections.todos.insert(makeTodo("t1", "Write tests")).when("settled");
     expect(todoRows(handle.db.collections.todos)).toEqual([
       { id: "t1", title: "Write tests", done: false },
     ]);
 
-    await handle.db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await handle.db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
     expect(handle.db.collections.todos.get("t1")?.done).toBe(true);
 
-    await handle.db.collections.todos.delete("t1").isPersisted.promise;
+    await handle.db.collections.todos.delete("t1").when("settled");
     expect(handle.db.collections.todos.size).toBe(0);
   });
 
@@ -30,7 +32,7 @@ describe("node event-sourced collection (sqlite)", () => {
     const handle = createNodeTodoHandle(sqlite, { clientId: "device-1" });
 
     await handle.ensureDb();
-    await handle.db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await handle.db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     const outbox = [...handle.db.collections.outbox.state.values()];
     expect(outbox).toHaveLength(1);
@@ -48,7 +50,7 @@ describe("node event-sourced collection (sqlite)", () => {
     const { sqlite, filePath } = openTempSqlite();
     const first = createNodeTodoHandle(sqlite, { clientId: "device-1" });
     await first.ensureDb();
-    await first.db.collections.todos.insert(makeTodo("t1", "Persisted")).isPersisted.promise;
+    await first.db.collections.todos.insert(makeTodo("t1", "Persisted")).when("settled");
     await first.close();
 
     // New connection + new EventSourcedDB on the same file — same device coming back.
@@ -77,7 +79,7 @@ describe("node event-sourced collection (sqlite)", () => {
     });
 
     await handle.ensureDb();
-    await handle.db.collections.todos.insert(makeTodo("local")).isPersisted.promise;
+    await handle.db.collections.todos.insert(makeTodo("local")).when("settled");
 
     const pushResult = await handle.db.sync();
     expect(pushResult.pushed).toBe(1);
@@ -103,7 +105,7 @@ describe("node event-sourced collection (sqlite)", () => {
     });
 
     await handle.ensureDb();
-    await handle.db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await handle.db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     const result = await handle.db.sync();
     expect(result.pushed).toBe(0);

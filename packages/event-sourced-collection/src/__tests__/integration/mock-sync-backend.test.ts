@@ -21,8 +21,7 @@ describe("createMockSyncBackend", () => {
     const a = await createDb(backend, { clientId: "a" });
     const b = await createDb(backend, { clientId: "b" });
 
-    await a.collections.todos.insert({ id: "t1", title: "Shared", done: false }).isPersisted
-      .promise;
+    await a.collections.todos.insert({ id: "t1", title: "Shared", done: false }).when("settled");
     await a.sync();
 
     const result = await b.sync();
@@ -35,7 +34,7 @@ describe("createMockSyncBackend", () => {
     const backend = createMockSyncBackend();
     const db = await createDb(backend);
 
-    await db.collections.todos.insert({ id: "t1", title: "One", done: false }).isPersisted.promise;
+    await db.collections.todos.insert({ id: "t1", title: "One", done: false }).when("settled");
     await db.sync();
     await db.retryDeadLetter();
     await db.sync();
@@ -62,7 +61,7 @@ describe("createMockSyncBackend", () => {
     const db = await createDb(backend, { pushBatchSize: 2 });
 
     for (const id of ["a", "b", "c", "d", "e"]) {
-      await db.collections.todos.insert({ id, title: id, done: false }).isPersisted.promise;
+      await db.collections.todos.insert({ id, title: id, done: false }).when("settled");
     }
     await db.sync();
 
@@ -75,7 +74,7 @@ describe("createMockSyncBackend", () => {
 
     backend.failNextPushes(1, "offline");
 
-    await db.collections.todos.insert({ id: "t1", title: "One", done: false }).isPersisted.promise;
+    await db.collections.todos.insert({ id: "t1", title: "One", done: false }).when("settled");
     const failed = await db.sync();
 
     expect(failed.errors[0]?.message).toBe("offline");
@@ -90,9 +89,8 @@ describe("createMockSyncBackend", () => {
 
     const db = await createDb(backend);
 
-    await db.collections.todos.insert({ id: "ok", title: "Fine", done: false }).isPersisted.promise;
-    await db.collections.todos.insert({ id: "bad", title: "Nope", done: false }).isPersisted
-      .promise;
+    await db.collections.todos.insert({ id: "ok", title: "Fine", done: false }).when("settled");
+    await db.collections.todos.insert({ id: "bad", title: "Nope", done: false }).when("settled");
 
     const result = await db.sync();
 

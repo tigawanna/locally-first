@@ -989,7 +989,7 @@ export type EventSourcedDBConfig<TDefs extends Record<string, CollectionDefConst
  * type Defs = { todos: CollectionDef<Todo, string> }
  *
  * async function useDb(db: EventSourcedDB<Defs>) {
- *   await db.collections.todos.insert({ id: "t1", title: "Hi", done: false }).isPersisted.promise
+ *   await db.collections.todos.insert({ id: "t1", title: "Hi", done: false }).when("settled")
  *   await db.setSyncEnabled(true)
  *   const result = await db.sync()
  *   if (result.deadLettered > 0) await db.retryDeadLetter()

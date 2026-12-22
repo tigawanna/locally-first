@@ -112,7 +112,7 @@ describe("syncEnabled", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(pushCalls).toBe(0);
@@ -144,7 +144,7 @@ describe("syncEnabled", () => {
     expect(db.getSyncEnabled()).toBe(true);
 
     await db.setSyncEnabled(false);
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
     expect(pushCalls).toBe(0);
 
@@ -182,7 +182,7 @@ describe("mutation logging", () => {
   it("appends an outbox entry for an insert", async () => {
     const db = await createDb();
 
-    await db.collections.todos.insert(makeTodo("t1", "Buy milk")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Buy milk")).when("settled");
 
     const rows = outboxRows(db);
     expect(rows).toHaveLength(1);
@@ -200,8 +200,8 @@ describe("mutation logging", () => {
   it("increments localSeq across successive mutations", async () => {
     const db = await createDb();
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
 
     const seqs = outboxRows(db)
       .map((row) => row.localSeq)
@@ -212,10 +212,12 @@ describe("mutation logging", () => {
   it("logs the modified payload for an update", async () => {
     const db = await createDb({ compactOnWrite: false });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
 
     const updateRow = outboxRows(db).find((row) => row.type === "update");
     expect(updateRow?.payload).toEqual({ id: "t1", title: "Task", done: true });
@@ -224,8 +226,8 @@ describe("mutation logging", () => {
   it("logs the original payload for a delete", async () => {
     const db = await createDb();
 
-    await db.collections.todos.insert(makeTodo("t1", "Keep")).isPersisted.promise;
-    await db.collections.todos.delete("t1").isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Keep")).when("settled");
+    await db.collections.todos.delete("t1").when("settled");
 
     const deleteRow = outboxRows(db).find((row) => row.type === "delete");
     expect(deleteRow?.payload).toEqual({ id: "t1", title: "Keep", done: false });
@@ -246,7 +248,7 @@ describe("offline behavior", () => {
   it("treats sync as a no-op when no transport is configured", async () => {
     const db = await createDb();
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result).toEqual({
@@ -273,7 +275,7 @@ describe("push", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result.pushed).toBe(1);
@@ -300,7 +302,7 @@ describe("push", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result.deadLettered).toBe(1);
@@ -329,7 +331,7 @@ describe("push", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
     await db.sync();
 
@@ -354,7 +356,7 @@ describe("push", () => {
     });
 
     for (const id of ["t1", "t2", "t3", "t4", "t5"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
 
     const result = await db.sync();
@@ -393,7 +395,7 @@ describe("push retry", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     const first = await db.sync();
     expect(first.pushed).toBe(0);
@@ -431,7 +433,7 @@ describe("push retry", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
     await db.sync();
 
@@ -454,7 +456,7 @@ describe("push retry", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     await db.sync();
     await db.sync();
@@ -492,7 +494,7 @@ describe("dead-letter queue", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
     expect(deadLetterRows(db)).toHaveLength(1);
 
@@ -514,7 +516,7 @@ describe("dead-letter queue", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     expect(await db.discardDeadLetter()).toBe(1);
@@ -538,7 +540,7 @@ describe("dead-letter queue", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     expect(deadLetterRows(db)[0]?.reason).toBe("conflict");
@@ -563,12 +565,14 @@ describe("dead-letter queue", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const insertId = outboxRows(db)[0]!.eventId;
 
-    await db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
 
     const updateId = outboxRows(db).find((row) => row.type === "update")!.eventId;
     expect(db.collections.rowversions.get("todos::t1")?.version).toBe(updateId);
@@ -585,7 +589,7 @@ describe("preload", () => {
   it("hydrates user collections from persistence before ready", async () => {
     const { sqlite, filePath } = openTempSqlite();
     const first = await openTodoDbOnSqlite(sqlite);
-    await first.collections.todos.insert(makeTodo("t1", "already-there")).isPersisted.promise;
+    await first.collections.todos.insert(makeTodo("t1", "already-there")).when("settled");
     first.dispose();
     sqlite.close();
 
@@ -643,7 +647,7 @@ describe("pull", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "Local")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Local")).when("settled");
     echoEventId = outboxRows(db)[0]!.eventId;
 
     const result = await db.sync();
@@ -859,7 +863,7 @@ describe("concurrent sync", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const eventId = outboxRows(db)[0]!.eventId;
 
     await Promise.all([db.sync(), db.sync(), db.sync()]);
@@ -872,7 +876,7 @@ describe("event metadata", () => {
   it("stamps clientId and a shared txId on logged mutations", async () => {
     const db = await createDb({ clientId: "device-a" });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     const row = outboxRows(db)[0]!;
     expect(row.clientId).toBe("device-a");
@@ -882,10 +886,12 @@ describe("event metadata", () => {
   it("records the pre-mutation state so updates and deletes are invertible", async () => {
     const db = await createDb({ compactOnWrite: false });
 
-    await db.collections.todos.insert(makeTodo("t1", "Before")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "After";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Before")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "After";
+      })
+      .when("settled");
 
     const insertRow = outboxRows(db).find((row) => row.type === "insert");
     const updateRow = outboxRows(db).find((row) => row.type === "update");
@@ -913,10 +919,12 @@ describe("event metadata", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "Before")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "After";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Before")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "After";
+      })
+      .when("settled");
     await db.sync();
 
     const update = outboxRows(db).find((row) => row.type === "update");
@@ -943,10 +951,12 @@ describe("event metadata", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1", "Before")).isPersisted.promise;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.title = "After";
-    }).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1", "Before")).when("settled");
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.title = "After";
+      })
+      .when("settled");
     await db.sync();
 
     expect(pushed.find((event) => event.type === "update")?.previous).toEqual({
@@ -961,21 +971,23 @@ describe("startup replay", () => {
   it("applies pending inbox events when the database initializes", async () => {
     const { sqlite, filePath } = openTempSqlite();
     const first = await openTodoDbOnSqlite(sqlite);
-    await first.collections.inbox.insert({
-      eventId: "s1",
-      globalSeq: 1,
-      collectionId: "todos",
-      type: "insert",
-      key: "t1",
-      payload: { id: "t1", title: "Persisted", done: false },
-      previous: null,
-      clientId: null,
-      schemaVersion: 1,
-      timestamp: 0,
-      sync: false,
-      skipped: false,
-      skipReason: null,
-    }).isPersisted.promise;
+    await first.collections.inbox
+      .insert({
+        eventId: "s1",
+        globalSeq: 1,
+        collectionId: "todos",
+        type: "insert",
+        key: "t1",
+        payload: { id: "t1", title: "Persisted", done: false },
+        previous: null,
+        clientId: null,
+        schemaVersion: 1,
+        timestamp: 0,
+        sync: false,
+        skipped: false,
+        skipReason: null,
+      })
+      .when("settled");
     first.dispose();
     sqlite.close();
 
@@ -1025,7 +1037,7 @@ describe("manualSync", () => {
       syncBatch: { minEvents: 2, delayMinutes: 10 },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const held = await db.manualSync();
     expect(held.pushed).toBe(0);
     expect(held.pulled).toBe(0);
@@ -1033,12 +1045,12 @@ describe("manualSync", () => {
     expect(held.batchHold).toBeInstanceOf(SyncBatchLimitError);
     expect(db.getSyncStatus().lastSyncAt).toBeNull();
 
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
     const result = await db.manualSync();
     expect(result.pushed).toBe(2);
     expect(result.batchHold).toBeNull();
 
-    await db.collections.todos.insert(makeTodo("t3")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t3")).when("settled");
     const heldAgain = await db.sync();
     expect(heldAgain.pushed).toBe(0);
     expect(heldAgain.batchHold).toBeInstanceOf(SyncBatchLimitError);
@@ -1055,7 +1067,7 @@ describe("manualSync", () => {
       syncBatch: { minEvents: 1, delayMinutes: 10 },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result.errors[0]?.message).toBe("push exploded");
@@ -1151,7 +1163,7 @@ describe("pruning", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     expect(outboxRows(db)).toHaveLength(1);
@@ -1179,10 +1191,10 @@ describe("pruning", () => {
     });
 
     for (const id of ["t1", "t2", "t3"]) {
-      await db.collections.todos.insert(makeTodo(id)).isPersisted.promise;
+      await db.collections.todos.insert(makeTodo(id)).when("settled");
     }
     await db.sync();
-    await db.collections.todos.insert(makeTodo("t4")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t4")).when("settled");
 
     const pruned = await db.pruneSyncedEvents({ keepLast: 1 });
 
@@ -1206,7 +1218,7 @@ describe("sync status", () => {
 
     expect(db.getSyncStatus()).toMatchObject({ isSynced: true, pendingCount: 0 });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     expect(db.getSyncStatus()).toMatchObject({ isSynced: false, pendingCount: 1 });
 
     await db.sync();
@@ -1226,12 +1238,12 @@ describe("sync status", () => {
 
     expect(seen).toEqual([0]);
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     expect(seen.at(-1)).toBe(1);
 
     unsubscribe();
     const countAfterUnsubscribe = seen.length;
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
 
     expect(seen).toHaveLength(countAfterUnsubscribe);
   });
@@ -1256,7 +1268,7 @@ describe("event schema versions", () => {
   it("stamps the configured version on authored events", async () => {
     const db = await createDb({ eventSchemaVersion: 3 });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
 
     expect(outboxRows(db)[0]?.schemaVersion).toBe(3);
   });
@@ -1344,12 +1356,14 @@ describe("conflict detection", () => {
   it("stamps baseVersion from the previously applied event", async () => {
     const db = await createDb({ conflictDetection: true, compactOnWrite: false });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const insertId = outboxRows(db)[0]!.eventId;
 
-    await db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
 
     const updateRow = outboxRows(db).find((row) => row.type === "update");
 
@@ -1375,11 +1389,13 @@ describe("conflict detection", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const insertId = outboxRows(db)[0]!.eventId;
-    await db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
 
     expect(outboxRows(db).find((row) => row.type === "update")?.baseVersion).toBe(insertId);
     await db.sync();
@@ -1399,9 +1415,11 @@ describe("conflict detection", () => {
     });
 
     await db.sync();
-    await db.collections.todos.update("t1", (draft) => {
-      draft.done = true;
-    }).isPersisted.promise;
+    await db.collections.todos
+      .update("t1", (draft) => {
+        draft.done = true;
+      })
+      .when("settled");
 
     expect(outboxRows(db)[0]?.baseVersion).toBe("remote-1");
   });
@@ -1425,7 +1443,7 @@ describe("leader election", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result.deferred).toBe(true);
@@ -1452,7 +1470,7 @@ describe("leader election", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     const result = await db.sync();
 
     expect(result).toMatchObject({ pushed: 1, deferred: false });
@@ -1480,7 +1498,7 @@ describe("lifecycle hooks", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     expect(calls).toEqual(["ready", "mutation:insert", "start:sync", "pushed:11", "complete:1"]);
@@ -1536,11 +1554,11 @@ describe("lifecycle hooks", () => {
       },
     });
 
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     await db.sync();
 
     backendId = "two";
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
     await db.sync();
 
     expect(events).toEqual(["dead:rejected", "dead:rejected", "mismatch:resetCursor"]);
@@ -1576,7 +1594,7 @@ describe("lifecycle hooks", () => {
     });
 
     await expect(
-      db.collections.todos.insert(makeTodo("t1")).isPersisted.promise,
+      db.collections.todos.insert(makeTodo("t1")).when("settled"),
     ).resolves.not.toThrow();
 
     const result = await db.sync();
@@ -1600,9 +1618,9 @@ describe("transaction batching", () => {
     });
 
     // A single collection call produces one txId; three calls produce three.
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
-    await db.collections.todos.insert(makeTodo("t3")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
+    await db.collections.todos.insert(makeTodo("t3")).when("settled");
 
     await db.sync();
 
@@ -1632,13 +1650,13 @@ describe("dispose", () => {
     const seen: number[] = [];
 
     db.subscribeSyncStatus((status) => seen.push(status.pendingCount));
-    await db.collections.todos.insert(makeTodo("t1")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t1")).when("settled");
     expect(seen.length).toBeGreaterThan(1);
 
     db.dispose();
     const countAtDispose = seen.length;
 
-    await db.collections.todos.insert(makeTodo("t2")).isPersisted.promise;
+    await db.collections.todos.insert(makeTodo("t2")).when("settled");
 
     expect(seen).toHaveLength(countAtDispose);
   });

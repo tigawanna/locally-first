@@ -116,7 +116,7 @@ type CollectionDefConstraint = {
  *   },
  * })
  *
- * await db.collections.todos.insert({ id: "t1", title: "Ship" }).isPersisted.promise
+ * await db.collections.todos.insert({ id: "t1", title: "Ship" }).when("settled")
  * await db.sync()
  * ```
  */
@@ -392,7 +392,7 @@ export async function createEventSourcedDB<
   // Outbox entries authored before a collection became local-only would
   // otherwise still be pushed.
   for (const entry of await pendingLocalOnlyOutbox(outbox, [...localOnlyIds])) {
-    await outbox.delete(entry.eventId).isPersisted.promise;
+    await outbox.delete(entry.eventId).when("settled");
   }
 
   const replayContext: ReplayContext = {
