@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-22
+
+This release moves the package to TanStack DB 1.0. It was tested against
+`1.0.0-rc.1.10`.
+
+**Upgrading from 0.0.17, in short:**
+
+- Upgrade `@tanstack/db`, `@tanstack/react-db` and your `*-db-sqlite-persistence` package to `1.0.0-rc` or later. TanStack DB 0.x is no longer supported.
+- Replace `tx.isPersisted.promise` with `tx.when("settled")` in your own code. TanStack DB 1.0 removed `isPersisted`.
+
+### Changed
+
+- **Breaking:** the peer ranges for `@tanstack/db` and every `@tanstack/*-db-sqlite-persistence` package are now `>=1.0.0-rc.0`. The old `>=0.6.0` range did not match TanStack prereleases.
+- The engine waits on transactions with `tx.when("settled")` instead of `tx.isPersisted.promise`. Both resolve with the transaction and reject with the original error.
+- Collection `onInsert`/`onUpdate`/`onDelete` hooks return `Promise<void>`, as TanStack DB 1.0 requires.
+- README and `docs/SETUP.md` examples use `when("settled")`.
+
 ## [0.0.17] - 2026-12-12
 
 This release changes how mutations become durable, how replicas converge, and who
