@@ -1,4 +1,5 @@
 import { DEFAULT_EVENT_SCHEMA_VERSION } from "./constants";
+import { findNewerLocalEdits, withoutOverwrittenFields } from "./newer-local-edits";
 import { writeRowVersion } from "./row-versions";
 import type {
   DeadLetterRow,
@@ -82,7 +83,20 @@ export async function replayEvent(
   const migrated = upcast(context, event);
   if (migrated.status !== "ok") return migrated.outcome;
 
-  const { type, key, payload } = migrated.event;
+  const newerLocalEdits = await findNewerLocalEdits(
+    adapter,
+    { collectionId, key: migrated.event.key, globalSeq: event.globalSeq },
+    context.conflictDetection,
+  );
+  const remaining = withoutOverwrittenFields(migrated.event, newerLocalEdits);
+  if (!remaining) {
+    const reason = "newer local edits replace it";
+    log.debug("replay skipped: older than local edits", { eventId, collectionId });
+    context.emit("onEventSkipped", { eventId, collectionId, reason });
+    return { status: "skipped", reason };
+  }
+
+  const { type, key, payload } = remaining;
 
   log.debug("replay applying mutation", { eventId, collectionId, type, key });
 
@@ -113,7 +127,7 @@ export async function replayEvent(
     return { status: "failed", error };
   }
 
-  if (context.conflictDetection) {
+  if (context.conflictDetection && newerLocalEdits.length === 0) {
     await writeRowVersion(context.adapter, collectionId, key, eventId);
   }
 

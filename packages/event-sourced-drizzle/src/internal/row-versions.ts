@@ -1,5 +1,5 @@
 import { rowVersionMetaKey } from "./constants";
-import type { DrizzleAdapter } from "./types";
+import type { DrizzleAdapter, OutboxRow } from "./types";
 
 export async function readRowVersion(
   adapter: DrizzleAdapter,
@@ -19,13 +19,34 @@ export async function writeRowVersion(
   await adapter.writeMeta(rowVersionMetaKey(collectionId, key), eventId);
 }
 
-export async function restoreRowVersion(
+/**
+ * Called when the server refused `rejected` and it left the outbox. Later edits
+ * must not be based on it, or the server would refuse them as stale. Queued
+ * edits, also those in `pushing`, move to the version the rejected event was
+ * based on. So does the row, unless it already shows a newer edit.
+ */
+export async function removeRejectedVersion(
   adapter: DrizzleAdapter,
-  collectionId: string,
-  key: string,
-  baseVersion: string | null,
+  rejected: OutboxRow,
+  pushing: readonly OutboxRow[],
 ): Promise<void> {
-  await adapter.writeMeta(rowVersionMetaKey(collectionId, key), baseVersion ?? "");
+  const { eventId, collectionId, key, baseVersion } = rejected;
+  // The server has this event after all: it came back in a pull.
+  if (await adapter.getInboxRow(eventId)) return;
+
+  if ((await readRowVersion(adapter, collectionId, key)) === eventId) {
+    await adapter.writeMeta(rowVersionMetaKey(collectionId, key), baseVersion ?? "");
+  }
+
+  const allQueued = await adapter.queryDueOutbox(Number.MAX_SAFE_INTEGER);
+  for (const queued of allQueued) {
+    if (queued.baseVersion === eventId) {
+      await adapter.updateOutbox(queued.eventId, { baseVersion });
+    }
+  }
+  for (const entry of pushing) {
+    if (entry.baseVersion === eventId) entry.baseVersion = baseVersion;
+  }
 }
 
 export function pendingRowVersion(

@@ -11,13 +11,22 @@ export const pgOutboxRequiredColumns = {
   /** Stringified collection key for SQL portability. */
   key: text("key").notNull(),
   payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  previous: jsonb("previous").$type<Record<string, unknown> | null>(),
+  /** Empty only for events written by 0.0.1; the push then uses the event id. */
+  txId: text("tx_id").notNull().default(""),
+  /** Empty only for events written by 0.0.1; the push then uses this device's id. */
+  clientId: text("client_id").notNull().default(""),
+  schemaVersion: integer("schema_version").notNull().default(1),
+  baseVersion: text("base_version"),
   timestamp: bigint("timestamp", { mode: "number" }).notNull(),
-  localSeq: integer("local_seq").notNull(),
+  /** Starts at `Date.now()`, which does not fit in `integer`. */
+  localSeq: bigint("local_seq", { mode: "number" }).notNull(),
   globalSeq: bigint("global_seq", { mode: "number" }),
   sync: boolean("sync").notNull().default(false),
   syncStatus: text("sync_status").$type<OutboxSyncStatus>().notNull().default("pending"),
   attemptCount: integer("attempt_count").notNull().default(0),
   lastAttemptAt: bigint("last_attempt_at", { mode: "number" }),
+  nextAttemptAt: bigint("next_attempt_at", { mode: "number" }),
   lastError: text("last_error"),
   lastErrorCode: text("last_error_code"),
   retryable: boolean("retryable"),
@@ -31,8 +40,15 @@ export const pgInboxRequiredColumns = {
   type: text("type").$type<MutationType>().notNull(),
   key: text("key").notNull(),
   payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  previous: jsonb("previous").$type<Record<string, unknown> | null>(),
+  clientId: text("client_id"),
+  schemaVersion: integer("schema_version").notNull().default(1),
   timestamp: bigint("timestamp", { mode: "number" }).notNull(),
   sync: boolean("sync").notNull().default(false),
+  skipped: boolean("skipped").notNull().default(false),
+  skipReason: text("skip_reason"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  lastError: text("last_error"),
 };
 
 /**
@@ -89,7 +105,7 @@ export const pgDeadLetterColumns = {
   clientId: text("client_id"),
   schemaVersion: integer("schema_version").notNull().default(1),
   timestamp: bigint("timestamp", { mode: "number" }).notNull(),
-  localSeq: integer("local_seq"),
+  localSeq: bigint("local_seq", { mode: "number" }),
   globalSeq: bigint("global_seq", { mode: "number" }),
   direction: text("direction").$type<"outbound" | "inbound">().notNull(),
   reason: text("reason").notNull(),

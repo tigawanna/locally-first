@@ -14,7 +14,7 @@
  * const adapter = createSQLiteAdapter(db, { outbox, inbox, syncMeta, deadLetter, collections });
  * ```
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { SQLiteTableWithColumns } from "drizzle-orm/sqlite-core";
 
 import type { DeadLetterRow, DrizzleAdapter, InboxRow, OutboxRow } from "../internal/types";
@@ -129,6 +129,15 @@ export function createSQLiteAdapter(db: SQLiteDb, config: SQLiteAdapterConfig): 
     async outboxHas(eventId: string): Promise<boolean> {
       const rows = await db.select().from(outbox).where(eq(outbox.eventId, eventId)).limit(1);
       return rows.length > 0;
+    },
+
+    async queryRowOutbox(collectionId: string, key: string): Promise<OutboxRow[]> {
+      const rows = await db
+        .select()
+        .from(outbox)
+        .where(and(eq(outbox.collectionId, collectionId), eq(outbox.key, key)))
+        .orderBy(outbox.localSeq);
+      return rows as OutboxRow[];
     },
 
     async readMeta(key: string): Promise<string | null> {

@@ -2,7 +2,7 @@ import type { NormalizedSyncTransport } from "../core/sync";
 import type { EventSourcedLogger } from "../utils/logger";
 import type { EmitHook } from "./hooks";
 import { CONFLICT_ERROR_CODE } from "./constants";
-import { restoreRowVersion } from "./row-versions";
+import { removeRejectedVersion } from "./row-versions";
 import type {
   DeadLetterReason,
   DeadLetterRow,
@@ -21,6 +21,7 @@ export type PushOutcome = {
 export type PushArgs = {
   adapter: DrizzleAdapter;
   push: NonNullable<NormalizedSyncTransport["push"]>;
+  clientId: string;
   batchSize: number;
   retry: ResolvedRetryConfig;
   now: number;
@@ -28,6 +29,9 @@ export type PushArgs = {
   log: EventSourcedLogger;
   conflictDetection?: boolean;
 };
+
+/** One push pass. `due` holds every event it is going to send. */
+type PushRun = PushArgs & { due: readonly OutboxRow[] };
 
 /**
  * Exponential backoff: doubles from baseDelayMs, capped at maxDelayMs.
@@ -54,10 +58,21 @@ function toOutboundEvent(entry: OutboxRow): OutboundEvent {
   };
 }
 
+function rowIdentity(entry: OutboxRow): string {
+  return JSON.stringify([entry.collectionId, entry.key]);
+}
+
 /**
  * Splits events into batches without splitting a txId across requests.
+ * With `splitSameRow`, two transactions that edit the same row go in separate
+ * requests: if the first is rejected, the second needs a new `baseVersion`
+ * before it is sent.
  */
-function batchByTransaction(events: OutboxRow[], size: number): OutboxRow[][] {
+function batchByTransaction(
+  events: OutboxRow[],
+  size: number,
+  splitSameRow: boolean,
+): OutboxRow[][] {
   const batches: OutboxRow[][] = [];
   let current: OutboxRow[] = [];
 
@@ -70,7 +85,12 @@ function batchByTransaction(events: OutboxRow[], size: number): OutboxRow[][] {
       index++;
     }
 
-    if (current.length > 0 && current.length + group.length > size) {
+    let mustSplit = current.length + group.length > size;
+    if (splitSameRow && !mustSplit) {
+      const currentRows = new Set(current.map(rowIdentity));
+      mustSplit = group.some((entry) => currentRows.has(rowIdentity(entry)));
+    }
+    if (current.length > 0 && mustSplit) {
       batches.push(current);
       current = [];
     }
@@ -100,15 +120,13 @@ function normalizePushResponse(
 }
 
 async function deadLetter(
-  adapter: DrizzleAdapter,
+  run: PushRun,
   entry: OutboxRow,
   reason: DeadLetterReason,
   message: string,
   code: string | null,
-  now: number,
-  emit: EmitHook,
-  log: EventSourcedLogger,
 ): Promise<void> {
+  const { adapter, now, emit, log } = run;
   const record: DeadLetterRow = {
     eventId: entry.eventId,
     collectionId: entry.collectionId,
@@ -132,9 +150,7 @@ async function deadLetter(
 
   await adapter.insertDeadLetter(record);
   await adapter.deleteOutboxRow(entry.eventId);
-  if (reason === "conflict") {
-    await restoreRowVersion(adapter, entry.collectionId, entry.key, entry.baseVersion);
-  }
+  if (run.conflictDetection) await removeRejectedVersion(adapter, entry, run.due);
 
   log.warn("event dead-lettered", {
     eventId: entry.eventId,
@@ -149,23 +165,23 @@ async function deadLetter(
 }
 
 async function handleFailure(
-  args: PushArgs,
+  run: PushRun,
   entry: OutboxRow,
   failure: PushFailure,
 ): Promise<number> {
-  const { adapter, retry, now, emit, log } = args;
+  const { adapter, retry, now, log } = run;
   const code = failure.code ?? null;
 
   // Non-retryable → dead-letter immediately.
   if (failure.retryable !== true) {
     const reason: DeadLetterReason = code === CONFLICT_ERROR_CODE ? "conflict" : "rejected";
-    await deadLetter(adapter, entry, reason, failure.message, code, now, emit, log);
+    await deadLetter(run, entry, reason, failure.message, code);
     return 1;
   }
 
   // Retry budget exhausted → dead-letter.
   if (entry.attemptCount >= retry.maxAttempts) {
-    await deadLetter(adapter, entry, "maxAttemptsExceeded", failure.message, code, now, emit, log);
+    await deadLetter(run, entry, "maxAttemptsExceeded", failure.message, code);
     return 1;
   }
 
@@ -190,14 +206,14 @@ async function handleFailure(
   return 0;
 }
 
-async function backoffBatch(args: PushArgs, batch: OutboxRow[], err: unknown): Promise<number> {
-  const { adapter, retry, now, emit, log } = args;
+async function backoffBatch(run: PushRun, batch: OutboxRow[], err: unknown): Promise<number> {
+  const { adapter, retry, now } = run;
   let deadLettered = 0;
 
   for (const entry of batch) {
     if (entry.attemptCount >= retry.maxAttempts) {
       const error = err instanceof Error ? err : new Error(String(err));
-      await deadLetter(adapter, entry, "maxAttemptsExceeded", error.message, null, now, emit, log);
+      await deadLetter(run, entry, "maxAttemptsExceeded", error.message, null);
       deadLettered++;
     } else {
       const delay = backoffDelay(entry.attemptCount, retry);
@@ -223,15 +239,21 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
   const { adapter, push, batchSize, now, log } = args;
 
   const due = await adapter.queryDueOutbox(now);
+  for (const entry of due) {
+    // The 0.0.1 tables had no columns for these, so its events lack them.
+    if (!entry.txId) entry.txId = entry.eventId;
+    if (!entry.clientId) entry.clientId = args.clientId;
+  }
 
   log.debug("push outbox", { dueCount: due.length, batchSize });
 
   if (due.length === 0) return { pushed: 0, deadLettered: 0 };
 
+  const run: PushRun = { ...args, due };
   let pushed = 0;
   let deadLettered = 0;
 
-  for (const batch of batchByTransaction(due, batchSize)) {
+  for (const batch of batchByTransaction(due, batchSize, args.conflictDetection === true)) {
     // Mark as pending + increment attempt count.
     for (const entry of batch) {
       const attemptCount = (entry.attemptCount ?? 0) + 1;
@@ -251,7 +273,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
     try {
       response = normalizePushResponse(await push(batch.map(toOutboundEvent)));
     } catch (err) {
-      deadLettered += await backoffBatch(args, batch, err);
+      deadLettered += await backoffBatch(run, batch, err);
       const error = err instanceof Error ? err : new Error(String(err));
       log.warn("push stopped after transport failure", {
         message: error.message,
@@ -280,7 +302,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
     for (const failure of response.failed ?? []) {
       const entry = byId.get(failure.eventId);
       if (!entry) continue;
-      deadLettered += await handleFailure(args, entry, failure);
+      deadLettered += await handleFailure(run, entry, failure);
     }
   }
 

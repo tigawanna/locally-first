@@ -11,6 +11,13 @@ export const sqliteOutboxRequiredColumns = {
   /** Stringified collection key for SQL portability. */
   key: text("key").notNull(),
   payload: text("payload", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
+  previous: text("previous", { mode: "json" }).$type<Record<string, unknown> | null>(),
+  /** Empty only for events written by 0.0.1; the push then uses the event id. */
+  txId: text("tx_id").notNull().default(""),
+  /** Empty only for events written by 0.0.1; the push then uses this device's id. */
+  clientId: text("client_id").notNull().default(""),
+  schemaVersion: integer("schema_version").notNull().default(1),
+  baseVersion: text("base_version"),
   timestamp: integer("timestamp").notNull(),
   localSeq: integer("local_seq").notNull(),
   globalSeq: integer("global_seq"),
@@ -18,6 +25,7 @@ export const sqliteOutboxRequiredColumns = {
   syncStatus: text("sync_status").$type<OutboxSyncStatus>().notNull().default("pending"),
   attemptCount: integer("attempt_count").notNull().default(0),
   lastAttemptAt: integer("last_attempt_at"),
+  nextAttemptAt: integer("next_attempt_at"),
   lastError: text("last_error"),
   lastErrorCode: text("last_error_code"),
   retryable: integer("retryable", { mode: "boolean" }),
@@ -31,8 +39,15 @@ export const sqliteInboxRequiredColumns = {
   type: text("type").$type<MutationType>().notNull(),
   key: text("key").notNull(),
   payload: text("payload", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
+  previous: text("previous", { mode: "json" }).$type<Record<string, unknown> | null>(),
+  clientId: text("client_id"),
+  schemaVersion: integer("schema_version").notNull().default(1),
   timestamp: integer("timestamp").notNull(),
   sync: integer("sync", { mode: "boolean" }).notNull().default(false),
+  skipped: integer("skipped", { mode: "boolean" }).notNull().default(false),
+  skipReason: text("skip_reason"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  lastError: text("last_error"),
 };
 
 /**

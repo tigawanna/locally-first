@@ -92,6 +92,8 @@ PGlite uses the same engine API with `event-sourced-drizzle/pg` — see [`exampl
 
 **Node / servers:** drizzle-kit as usual — `drizzle-kit generate`, then `migrate()` from `drizzle-orm/*/migrator`, or `drizzle-kit push` in development.
 
+**Upgrading from 0.0.1:** the outbox, inbox and dead-letter tables have new columns. Generate and run a migration before you start the engine. The 0.0.1 SQLite tables never sent anything; the events stuck in that outbox are sent on the first sync after the upgrade.
+
 **Browser / Vite local-first:** drizzle-kit cannot run in the browser. Generate SQL with drizzle-kit, then apply those files at runtime. [proj-airi/drizzle-orm-browser](https://github.com/proj-airi/drizzle-orm-browser) bundles journaled migrations into `virtual:drizzle-migrations.sql` and applies them with a browser migrator (PGlite, SQLite, DuckDB WASM):
 
 ```ts
@@ -136,6 +138,7 @@ src/
 │   ├── hooks.ts           # Lifecycle hook emitter
 │   ├── push.ts            # Outbox → server (batching, retry, dead-letter)
 │   ├── pull.ts            # Server → inbox (cursor, overlap, local-origin filtering)
+│   ├── newer-local-edits.ts # Keeps local edits when an older remote event is replayed
 │   ├── replay.ts          # Inbox → domain tables (upcast, apply, dead-letter)
 │   ├── serial-queue.ts    # In-process mutual exclusion
 │   ├── sync-meta.ts       # Pull cursor, clientId, backendId persistence
@@ -182,6 +185,7 @@ type DrizzleAdapter = {
   getInboxRow: (eventId: string) => Promise<InboxRow | undefined>;
   queryUnresolvedInbox: () => Promise<InboxRow[]>;
   outboxHas: (eventId: string) => Promise<boolean>;
+  queryRowOutbox?: (collectionId: string, key: string) => Promise<OutboxRow[]>;
   readMeta: (key: string) => Promise<string | null>;
   writeMeta: (key: string, value: string) => Promise<void>;
   domainInsert: (collectionId: string, row: Record<string, unknown>) => Promise<void>;
@@ -193,6 +197,8 @@ type DrizzleAdapter = {
   domainDelete: (collectionId: string, key: string | number) => Promise<void>;
 };
 ```
+
+`queryRowOutbox` returns every outbox row of one domain row, synced or not, ordered by `localSeq`. It is optional so that existing adapters keep working, but without it an older change from another device can undo a newer edit that was already pushed. The included adapters have it.
 
 ### Extensible Inbox/Outbox Tables
 

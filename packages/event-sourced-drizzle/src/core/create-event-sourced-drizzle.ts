@@ -87,6 +87,9 @@ export async function createEventSourcedDrizzle<const TCollections extends Colle
   let syncEnabled = config.syncEnabled ?? true;
 
   const adapter: DrizzleAdapter = config.adapter;
+  if (transport && !adapter.queryRowOutbox) {
+    log.warn("adapter has no queryRowOutbox: an older remote change can undo a pushed edit");
+  }
   const unknownEventHandling = config.unknownEventHandling ?? "skip";
   const pullOverlap = Math.max(0, config.pullOverlap ?? 0);
   const eventSchemaVersion = config.eventSchemaVersion ?? DEFAULT_EVENT_SCHEMA_VERSION;
@@ -387,6 +390,7 @@ export async function createEventSourcedDrizzle<const TCollections extends Colle
         const outcome = await pushOutbox({
           adapter,
           push: transport.push,
+          clientId,
           batchSize: pushBatchSize,
           retry,
           now: Date.now(),

@@ -2,6 +2,7 @@ import type { NormalizedSyncTransport, PullResponse, ServerEvent } from "../core
 import type { EventSourcedLogger } from "../utils/logger";
 import type { EmitHook, BackendMismatchPolicy } from "./hooks";
 import type { DrizzleAdapter, InboxRow, ReplayContext } from "./types";
+import { SYNCMETA_KEY_BACKEND_RESET_AT } from "./constants";
 import { replayEvent, handleReplayFailure } from "./replay";
 import { readBackendId, readPullCursor, writeBackendId, writePullCursor } from "./sync-meta";
 
@@ -127,6 +128,7 @@ async function reconcileBackendIdentity(
   // resetCursor: wipe inbox, pull from zero, update backendId.
   log.warn("backend mismatch: resetting cursor", { expected, received: receivedId });
   await writeBackendId(adapter, receivedId);
+  await adapter.writeMeta(SYNCMETA_KEY_BACKEND_RESET_AT, String(Date.now()));
   await writePullCursor(adapter, 0);
 
   return { reset: true, requeued: 0 };

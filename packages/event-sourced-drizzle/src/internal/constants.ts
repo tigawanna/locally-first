@@ -22,6 +22,8 @@ export const SYNCMETA_KEY_CLIENT_ID = "clientId";
 export const SYNCMETA_KEY_BACKEND_ID = "backendId";
 export const SYNCMETA_KEY_LAST_SYNC_AT = "lastSyncAt";
 export const SYNCMETA_KEY_LAST_ERROR = "lastError";
+/** When the device last moved to a different server, in ms. */
+export const SYNCMETA_KEY_BACKEND_RESET_AT = "backendResetAt";
 export const SYNCMETA_KEY_ROWVERSION_PREFIX = "rowversion:";
 
 export function rowVersionMetaKey(collectionId: string, key: string): string {

@@ -36,6 +36,11 @@ export type DrizzleAdapter = {
   queryUnresolvedInbox: () => Promise<InboxRow[]>;
   /** Check if an eventId exists in the outbox. */
   outboxHas: (eventId: string) => Promise<boolean>;
+  /**
+   * Every outbox row of one domain row, synced or not, oldest first. Without it
+   * an older change of another device can undo a newer edit that was pushed.
+   */
+  queryRowOutbox?: (collectionId: string, key: string) => Promise<OutboxRow[]>;
   /** Read sync-meta value. */
   readMeta: (key: string) => Promise<string | null>;
   /** Write sync-meta value. */

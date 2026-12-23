@@ -104,6 +104,11 @@ describe("sqlite schema builders", () => {
       type: "insert" as const,
       key: "t1",
       payload: {},
+      previous: null,
+      txId: "tx1",
+      clientId: "c1",
+      schemaVersion: 1,
+      baseVersion: null,
       timestamp: 1,
       localSeq: 1,
       globalSeq: null,
@@ -111,6 +116,7 @@ describe("sqlite schema builders", () => {
       syncStatus: "pending" as const,
       attemptCount: 0,
       lastAttemptAt: null,
+      nextAttemptAt: null,
       lastError: null,
       lastErrorCode: null,
       retryable: null,
@@ -125,8 +131,15 @@ describe("sqlite schema builders", () => {
       type: "update" as const,
       key: "t1",
       payload: { title: "x" },
+      previous: null,
+      clientId: null,
+      schemaVersion: 1,
       timestamp: 2,
       sync: false,
+      skipped: false,
+      skipReason: null,
+      attemptCount: 0,
+      lastError: null,
       receivedAt: 3,
     } satisfies InboxRow;
 
@@ -153,6 +166,7 @@ describe("pg schema builders", () => {
     expect(outbox.retryable.notNull).toBe(false);
     expect(outbox.timestamp.columnType).toBe("PgBigInt53");
     expect(outbox.globalSeq.columnType).toBe("PgBigInt53");
+    expect(outbox.localSeq.columnType).toBe("PgBigInt53");
   });
 
   it("uses custom table names", () => {

@@ -22,6 +22,7 @@
     "url": "https://github.com/tigawanna/locally-first.git"
   },
   "files": [
+    "CHANGELOG.md",
     "dist",
     "examples",
     "LICENSE",

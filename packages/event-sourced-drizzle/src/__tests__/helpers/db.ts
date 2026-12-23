@@ -7,7 +7,7 @@
 
 import { PGlite } from "@electric-sql/pglite";
 import Database from "better-sqlite3";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { drizzle as drizzlePg } from "drizzle-orm/pglite";
 import { afterEach } from "vite-plus/test";
@@ -19,6 +19,8 @@ import type { SyncTransport } from "../../core/protocol";
 import type { EventSourcedDrizzle, EventSourcedDrizzleConfig } from "../../core/types";
 
 import {
+  PG_DDL,
+  SQLITE_DDL,
   pgDeadLetter,
   pgInbox,
   pgOutbox,
@@ -50,6 +52,7 @@ export type TestContext = {
   adapter: DrizzleAdapter;
   /** Raw DB access for assertions. */
   rawQuery: <T>(query: string) => T[];
+  readTodos: () => Promise<Todo[]>;
   cleanup: () => Promise<void>;
   dbType: "sqlite" | "pglite";
 };
@@ -66,82 +69,6 @@ afterEach(async () => {
 });
 
 // --- SQLite ---
-
-const SQLITE_DDL = `
-  CREATE TABLE IF NOT EXISTS sync_outbox (
-    event_id TEXT PRIMARY KEY,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    previous TEXT,
-    tx_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    base_version TEXT,
-    timestamp INTEGER NOT NULL,
-    local_seq INTEGER NOT NULL,
-    global_seq INTEGER,
-    sync INTEGER NOT NULL DEFAULT 0,
-    sync_status TEXT NOT NULL DEFAULT 'pending',
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    last_attempt_at INTEGER,
-    next_attempt_at INTEGER,
-    last_error TEXT,
-    last_error_code TEXT,
-    retryable INTEGER
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_inbox (
-    event_id TEXT PRIMARY KEY,
-    global_seq INTEGER NOT NULL,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    previous TEXT,
-    client_id TEXT,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    timestamp INTEGER NOT NULL,
-    sync INTEGER NOT NULL DEFAULT 0,
-    skipped INTEGER NOT NULL DEFAULT 0,
-    skip_reason TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_dead_letter (
-    event_id TEXT PRIMARY KEY,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    previous TEXT,
-    tx_id TEXT,
-    client_id TEXT,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    timestamp INTEGER NOT NULL,
-    local_seq INTEGER,
-    global_seq INTEGER,
-    direction TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    message TEXT NOT NULL,
-    code TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    failed_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS todos (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    done INTEGER NOT NULL DEFAULT 0
-  );
-`;
 
 export async function createSqliteTestContext(
   options: Partial<
@@ -191,6 +118,7 @@ export async function createSqliteTestContext(
     engine,
     adapter,
     rawQuery: <T>(query: string) => sqlite.prepare(query).all() as T[],
+    readTodos: async () => db.select().from(sqliteTodos),
     cleanup: async () => {
       engine.dispose();
       sqlite.close();
@@ -203,82 +131,6 @@ export async function createSqliteTestContext(
 }
 
 // --- PGlite ---
-
-const PG_DDL = `
-  CREATE TABLE IF NOT EXISTS sync_outbox (
-    event_id TEXT PRIMARY KEY,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload JSONB NOT NULL DEFAULT '{}',
-    previous JSONB,
-    tx_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    base_version TEXT,
-    timestamp BIGINT NOT NULL,
-    local_seq BIGINT NOT NULL,
-    global_seq BIGINT,
-    sync BOOLEAN NOT NULL DEFAULT false,
-    sync_status TEXT NOT NULL DEFAULT 'pending',
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    last_attempt_at BIGINT,
-    next_attempt_at BIGINT,
-    last_error TEXT,
-    last_error_code TEXT,
-    retryable BOOLEAN
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_inbox (
-    event_id TEXT PRIMARY KEY,
-    global_seq BIGINT NOT NULL,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload JSONB NOT NULL DEFAULT '{}',
-    previous JSONB,
-    client_id TEXT,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    timestamp BIGINT NOT NULL,
-    sync BOOLEAN NOT NULL DEFAULT false,
-    skipped BOOLEAN NOT NULL DEFAULT false,
-    skip_reason TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sync_dead_letter (
-    event_id TEXT PRIMARY KEY,
-    collection_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    key TEXT NOT NULL,
-    payload JSONB NOT NULL DEFAULT '{}',
-    previous JSONB,
-    tx_id TEXT,
-    client_id TEXT,
-    schema_version INTEGER NOT NULL DEFAULT 1,
-    timestamp BIGINT NOT NULL,
-    local_seq INTEGER,
-    global_seq BIGINT,
-    direction TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    message TEXT NOT NULL,
-    code TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    failed_at BIGINT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS todos (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    done BOOLEAN NOT NULL DEFAULT false
-  );
-`;
 
 export async function createPgliteTestContext(
   options: Partial<
@@ -384,6 +236,14 @@ export async function createPgliteTestContext(
       return rows.length > 0;
     },
 
+    async queryRowOutbox(collectionId: string, key: string): Promise<any[]> {
+      return getDb()
+        .select()
+        .from(pgOutbox)
+        .where(and(eq(pgOutbox.collectionId, collectionId), eq(pgOutbox.key, key)))
+        .orderBy(pgOutbox.localSeq);
+    },
+
     async readMeta(key: string): Promise<string | null> {
       const rows = await getDb().select().from(pgSyncMeta).where(eq(pgSyncMeta.key, key)).limit(1);
       return (rows[0] as any)?.value ?? null;
@@ -435,6 +295,7 @@ export async function createPgliteTestContext(
     rawQuery: (_query: string) => {
       throw new Error("Use rawQueryAsync for PGlite");
     },
+    readTodos: async () => db.select().from(pgTodos),
     cleanup: async () => {
       engine.dispose();
       await client.close();

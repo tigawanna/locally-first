@@ -16,6 +16,8 @@ pnpm --filter event-sourced-drizzle example:generate:pglite
 pnpm --filter event-sourced-drizzle example:pglite
 ```
 
+Run the `example:generate:*` script again after you update the package: the sync tables can have new columns.
+
 **Do not** `db.insert` / `db.update` / `db.delete` on synced domain tables. Those bypass the outbox, so the change never syncs. Use `engine.mutate.insert` / `update` / `delete`.
 
 **Do** query with Drizzle as usual: `db.select().from(todos)`, joins, filters, aggregates.

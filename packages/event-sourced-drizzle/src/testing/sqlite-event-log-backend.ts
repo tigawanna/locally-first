@@ -167,7 +167,9 @@ export function createSqliteEventLogBackend(
       const failed: PushFailure[] = [];
 
       for (const event of batch) {
-        if (conflictDetection && event.baseVersion) {
+        // A device sends an event again when the answer to its push was lost.
+        const isResent = findByEventId(event.eventId) !== undefined;
+        if (conflictDetection && event.baseVersion && !isResent) {
           const head = headEventId(event.collectionId, String(event.key));
           if (head !== null && head !== event.baseVersion) {
             failed.push({
