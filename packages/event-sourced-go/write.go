@@ -302,7 +302,11 @@ func (e *Engine) buildEvent(ctx context.Context, writer *Writer, change netChang
 		if err != nil {
 			return entry, err
 		}
-		tail := foldableTail(eventsAfterLastDelete(chain), e.isReserved)
+		tail := foldableTail(eventsAfterLastDelete(chain), func(event OutboxEntry) bool {
+			// If the server took an event whose answer was lost, a fold based on
+			// the version before it would be refused as stale.
+			return e.isReserved(event.EventID) || (e.cfg.ConflictDetection && mayBeOnServer(event))
+		})
 		if len(tail) > 0 && allInsertOrUpdate(tail) {
 			anchor := anchorEvent(tail, chain)
 			eventType, payload, previous, foldedBase := foldedBody(tail, entry.Payload, now)
@@ -421,11 +425,57 @@ func (e *Engine) readRowVersion(ctx context.Context, tx Executor, collection str
 	return &version, nil
 }
 
+// setRowVersion records the event a row shows. global_seq is the highest server
+// sequence the row contains, so a local edit (nil globalSeq) keeps the stored
+// one: the edit is a full row built on that state.
 func (e *Engine) setRowVersion(ctx context.Context, tx Executor, collection string, key Key, version string, globalSeq *int64) error {
 	statement := "INSERT INTO " + quoteIdent(e.schema.RowVersions()) +
 		" (collection_id, key, version, global_seq) VALUES (?, ?, ?, ?) " +
-		"ON CONFLICT(collection_id, key) DO UPDATE SET version = excluded.version, global_seq = excluded.global_seq"
+		"ON CONFLICT(collection_id, key) DO UPDATE SET version = excluded.version, global_seq = COALESCE(excluded.global_seq, global_seq)"
 	_, err := tx.ExecContext(ctx, statement, collection, KeyString(key), version, globalSeq)
+	return err
+}
+
+// showsNewerQueuedEdit is true when the row shows a local edit that is still
+// queued and is not eventID. That edit contains eventID, so applying eventID
+// to the row would undo it.
+func (e *Engine) showsNewerQueuedEdit(ctx context.Context, tx Executor, collection string, key Key, eventID string) (bool, error) {
+	row, err := scanRow(ctx, tx,
+		"SELECT 1 AS found FROM "+quoteIdent(e.schema.RowVersions())+" rv"+
+			" JOIN "+quoteIdent(e.schema.Outbox())+" o ON o.event_id = rv.version"+
+			" WHERE rv.collection_id = ? AND rv.key = ? AND o.is_synced = 0 AND o.event_id <> ?",
+		collection, KeyString(key), eventID)
+	return row != nil, err
+}
+
+// markContained records that the row already contains the event at globalSeq,
+// without changing the row or its version.
+func (e *Engine) markContained(ctx context.Context, tx Executor, collection string, key Key, globalSeq int64) error {
+	_, err := tx.ExecContext(ctx,
+		"UPDATE "+quoteIdent(e.schema.RowVersions())+" SET global_seq = ?"+
+			" WHERE collection_id = ? AND key = ? AND (global_seq IS NULL OR global_seq < ?)",
+		globalSeq, collection, KeyString(key), globalSeq)
+	return err
+}
+
+// replaceBaseVersion is called when the event from leaves the outbox and the
+// server will never have it. Queued events based on it, and the row itself,
+// move to the version to. A nil to means the row was never on the server.
+func (e *Engine) replaceBaseVersion(ctx context.Context, tx Executor, collection string, key Key, from string, to *string) error {
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE "+quoteIdent(e.schema.Outbox())+" SET base_version = ?"+
+			" WHERE collection_id = ? AND key = ? AND is_synced = 0 AND base_version = ?",
+		to, collection, KeyString(key), from); err != nil {
+		return err
+	}
+	rowVersions := quoteIdent(e.schema.RowVersions())
+	where := " WHERE collection_id = ? AND key = ? AND version = ?"
+	if to == nil {
+		_, err := tx.ExecContext(ctx, "DELETE FROM "+rowVersions+where, collection, KeyString(key), from)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE "+rowVersions+" SET version = ?"+where,
+		*to, collection, KeyString(key), from)
 	return err
 }
 

@@ -72,7 +72,7 @@ func (e *Engine) compactRow(ctx context.Context, collection string, key Key) (Co
 			return err
 		}
 		for _, life := range closedLives(events) {
-			counts, err := e.compactClosedLife(ctx, tx, collection, key, life)
+			counts, err := e.compactClosedLife(ctx, tx, collection, key, life, events)
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,9 @@ func (e *Engine) compactRow(ctx context.Context, collection string, key Key) (Co
 		}
 
 		open := openLife(events)
-		chain := foldableTail(open, e.isReserved)
+		chain := foldableTail(open, func(event OutboxEntry) bool {
+			return mayBeOnServer(event) || e.isReserved(event.EventID)
+		})
 		if len(chain) < 2 || !allInsertOrUpdate(chain) {
 			return nil
 		}
@@ -97,6 +99,10 @@ func (e *Engine) compactRow(ctx context.Context, collection string, key Key) (Co
 		if err := e.replaceChain(ctx, tx, chain, replacement); err != nil {
 			return err
 		}
+		replaced := chain[len(chain)-1].EventID
+		if err := e.replaceBaseVersion(ctx, tx, collection, key, replaced, &replacement.EventID); err != nil {
+			return err
+		}
 		result.Compacted++
 		result.Removed += len(chain) - 1
 		return nil
@@ -104,11 +110,21 @@ func (e *Engine) compactRow(ctx context.Context, collection string, key Key) (Co
 	return result, err
 }
 
-func (e *Engine) compactClosedLife(ctx context.Context, tx Executor, collection string, key Key, life []OutboxEntry) (CompactResult, error) {
+// compactClosedLife shortens a span that ends in a delete. It drops the span
+// only when it starts with its own unsent insert, because then the server never
+// had the row. Otherwise one delete replaces the unsent events.
+//
+// Having no sent event in the outbox does not prove the server never had the
+// row: PruneSyncedEvents removes them, and a row pulled from another device
+// never had any here.
+//
+// life is part of rowEvents, so a base version moved here is also seen by the
+// spans that follow.
+func (e *Engine) compactClosedLife(ctx context.Context, tx Executor, collection string, key Key, life, rowEvents []OutboxEntry) (CompactResult, error) {
 	var result CompactResult
 	start := -1
 	for index, event := range life {
-		if !event.IsSynced {
+		if !mayBeOnServer(event) {
 			start = index
 			break
 		}
@@ -118,35 +134,46 @@ func (e *Engine) compactClosedLife(ctx context.Context, tx Executor, collection 
 	}
 	suffix := life[start:]
 	for _, event := range suffix {
-		if event.IsSynced || e.isReserved(event.EventID) {
+		if mayBeOnServer(event) || e.isReserved(event.EventID) {
 			return result, nil
 		}
 	}
-	if start == 0 {
+	oldest := suffix[0]
+	current := suffix[len(suffix)-1]
+	if start == 0 && oldest.Type == MutationInsert {
 		for _, event := range suffix {
 			if err := e.deleteOutbox(ctx, tx, event.EventID); err != nil {
 				return result, err
 			}
 			result.Removed++
 		}
-		return result, nil
+		rebaseEvents(rowEvents, current.EventID, oldest.BaseVersion)
+		return result, e.replaceBaseVersion(ctx, tx, collection, key, current.EventID, oldest.BaseVersion)
 	}
 	if len(suffix) == 1 {
 		return result, nil
 	}
 
-	lastSynced := life[start-1]
-	current := suffix[len(suffix)-1]
+	serverRow := current.Payload
+	if start > 0 {
+		serverRow = life[start-1].Payload
+	} else if len(oldest.Previous) > 0 {
+		serverRow = oldest.Previous
+	}
 	now := e.now().UnixMilli()
 	replacement := OutboxEntry{
 		EventID: e.newID(), CollectionID: collection, Type: MutationDelete, Key: key,
-		Payload: lastSynced.Payload, Previous: lastSynced.Payload,
-		BaseVersion: stringPointer(lastSynced.EventID),
+		Payload: serverRow, Previous: serverRow,
+		BaseVersion: oldest.BaseVersion,
 		TxID:        current.TxID, ClientID: current.ClientID, SchemaVersion: current.SchemaVersion,
 		Timestamp: current.Timestamp, LocalSeq: current.LocalSeq, IsCompaction: true,
 		CompactedAt: timePointer(now), SyncStatus: "pending",
 	}
 	if err := e.replaceChain(ctx, tx, suffix, replacement); err != nil {
+		return result, err
+	}
+	rebaseEvents(rowEvents, current.EventID, &replacement.EventID)
+	if err := e.replaceBaseVersion(ctx, tx, collection, key, current.EventID, &replacement.EventID); err != nil {
 		return result, err
 	}
 	result.Compacted++
@@ -163,17 +190,27 @@ func (e *Engine) replaceChain(ctx context.Context, tx Executor, chain []OutboxEn
 	return e.insertOutbox(ctx, tx, replacement)
 }
 
+// closedLives returns the spans that end in a delete, as parts of events.
 func closedLives(events []OutboxEntry) [][]OutboxEntry {
 	lives := make([][]OutboxEntry, 0)
-	current := make([]OutboxEntry, 0)
-	for _, event := range events {
-		current = append(current, event)
+	start := 0
+	for index, event := range events {
 		if event.Type == MutationDelete {
-			lives = append(lives, current)
-			current = make([]OutboxEntry, 0)
+			lives = append(lives, events[start:index+1])
+			start = index + 1
 		}
 	}
 	return lives
+}
+
+// rebaseEvents is replaceBaseVersion for events that are already in memory.
+func rebaseEvents(events []OutboxEntry, from string, to *string) {
+	for index := range events {
+		base := events[index].BaseVersion
+		if base != nil && *base == from {
+			events[index].BaseVersion = to
+		}
+	}
 }
 
 func openLife(events []OutboxEntry) []OutboxEntry {

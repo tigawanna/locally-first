@@ -11,13 +11,19 @@ func eventsAfterLastDelete(events []OutboxEntry) []OutboxEntry {
 	return append([]OutboxEntry(nil), events...)
 }
 
-// foldableTail is the unsynced, not-in-flight suffix of a chain. Compaction
-// must never rewrite a payload that has already left the device.
-func foldableTail(events []OutboxEntry, reserved func(string) bool) []OutboxEntry {
+// mayBeOnServer is true when the event was sent before. The server may have it
+// although no answer arrived.
+func mayBeOnServer(event OutboxEntry) bool {
+	return event.IsSynced || event.LastAttemptAt != nil
+}
+
+// foldableTail is the suffix of a chain up to a synced event or one that must
+// stay as it is, such as an event reserved for a running push.
+func foldableTail(events []OutboxEntry, mustStay func(OutboxEntry) bool) []OutboxEntry {
 	tail := make([]OutboxEntry, 0, len(events))
 	for index := len(events) - 1; index >= 0; index-- {
 		event := events[index]
-		if event.IsSynced || reserved(event.EventID) {
+		if event.IsSynced || mustStay(event) {
 			break
 		}
 		tail = append(tail, event)

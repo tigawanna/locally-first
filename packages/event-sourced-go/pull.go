@@ -77,7 +77,14 @@ func (e *Engine) pullInbox(ctx context.Context, transport Transport) (PullOutcom
 			if err != nil {
 				return outcome, err
 			}
-			if localOrigin && applied {
+			contained := false
+			if localOrigin && !applied {
+				contained, err = e.keepNewerQueuedEdit(ctx, event)
+				if err != nil {
+					return outcome, err
+				}
+			}
+			if localOrigin && (applied || contained) {
 				if e.cfg.RecordLocalEchoes {
 					// Recorded already resolved, like the TypeScript engine's
 					// markInboxEventResolved: the row watermark proves it is applied.
@@ -172,14 +179,23 @@ func serverEventToReplay(event ServerEvent) replayEventInput {
 	}
 }
 
+// isLocalOrigin is true when this device authored the event. An event that was
+// still queued is marked synced, because the pull proves the server has it.
 func (e *Engine) isLocalOrigin(ctx context.Context, event ServerEvent) (bool, error) {
-	exists, err := scanRow(ctx, e.db,
-		"SELECT 1 AS found FROM "+quoteIdent(e.schema.Outbox())+" WHERE event_id = ? LIMIT 1", event.EventID)
+	queued, err := scanRow(ctx, e.db,
+		"SELECT is_synced FROM "+quoteIdent(e.schema.Outbox())+" WHERE event_id = ? LIMIT 1", event.EventID)
 	if err != nil {
 		return false, err
 	}
-	if exists != nil {
-		return true, nil
+	if queued != nil {
+		if boolValue(queued, "is_synced") {
+			return true, nil
+		}
+		// The server has the event although the answer to its push was lost.
+		// Sending it again is not needed and a strict server might refuse it.
+		return true, e.db.Write(ctx, func(tx Executor) error {
+			return e.markOutboxSynced(ctx, tx, event.EventID, event.GlobalSeq)
+		})
 	}
 	e.mu.Lock()
 	clientID := e.clientID
@@ -193,6 +209,23 @@ func (e *Engine) isAlreadyApplied(ctx context.Context, event ServerEvent) (bool,
 		return false, err
 	}
 	return watermark != nil && *watermark >= event.GlobalSeq, nil
+}
+
+// keepNewerQueuedEdit handles this device's own event coming back while the row
+// shows a newer edit that is still queued. That happens when the server took
+// the event but its answer was lost. It returns true when the event must not be
+// applied, because the edit already contains it.
+func (e *Engine) keepNewerQueuedEdit(ctx context.Context, event ServerEvent) (bool, error) {
+	var hasNewerEdit bool
+	err := e.db.Write(ctx, func(tx Executor) error {
+		var err error
+		hasNewerEdit, err = e.showsNewerQueuedEdit(ctx, tx, event.CollectionID, event.Key, event.EventID)
+		if err != nil || !hasNewerEdit {
+			return err
+		}
+		return e.markContained(ctx, tx, event.CollectionID, event.Key, event.GlobalSeq)
+	})
+	return hasNewerEdit, err
 }
 
 // replayDetached is the recordLocalEchoes=false path: replay without adding an

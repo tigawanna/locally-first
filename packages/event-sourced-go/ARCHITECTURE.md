@@ -75,6 +75,22 @@ origin, eventId}` after commit. A Wails service forwards it to the frontend,
   the write mutex and the sync gate.
 - Bundler-specific helpers, lazy singletons, worker transports.
 
+## Rows with queued edits
+
+`es_rowversions.version` is the event a row shows; `global_seq` is the highest
+server sequence the row contains. A local edit changes `version` and keeps
+`global_seq`, so an older event that is pulled later cannot undo the edit. When
+a confirmed or echoed event sits below a newer queued edit, only `global_seq`
+moves.
+
+When an event leaves the outbox and the server will never have it (rejected,
+folded or dropped by `Compact`), queued events and rows based on it move to the
+version that takes its place. Otherwise the next edit would be refused as a
+conflict with the device itself.
+
+An event with `last_attempt_at` set may be on the server even without an answer.
+`Compact` never folds or drops it.
+
 ## Row watermark retention
 
 `es_rowversions` keeps one entry per touched key. `Engine.PruneRowVersions`

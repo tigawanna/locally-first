@@ -246,17 +246,17 @@ func (e *Engine) pushOutbox(ctx context.Context, transport Transport) (PushOutco
 			outcome.Errors = append(outcome.Errors, err)
 			return outcome, err
 		}
+		if e.cfg.ConflictDetection && outcome.DeadLettered > 0 {
+			// An event rejected earlier in this push may have been the base of these.
+			if err := e.reloadBaseVersions(ctx, batch.groups); err != nil {
+				outcome.Errors = append(outcome.Errors, err)
+				return outcome, err
+			}
+		}
 		entries := make([]OutboxEntry, 0, batch.count)
 		for _, group := range batch.groups {
 			entries = append(entries, group.entries...)
 		}
-		events := make([]OutboundEvent, 0, len(entries))
-		for _, entry := range entries {
-			sendPrevious := e.cfg.SendPrevious
-			sendBaseVersion := e.cfg.ConflictDetection
-			events = append(events, toOutboundEvent(entry, sendPrevious, sendBaseVersion))
-		}
-
 		result := e.postGroups(ctx, transport, batch.groups)
 		stop := false
 		applyErr := e.db.Write(ctx, func(tx Executor) error {
@@ -272,7 +272,16 @@ func (e *Engine) pushOutbox(ctx context.Context, transport Transport) (PushOutco
 				if err := e.markOutboxSynced(ctx, tx, entry.EventID, confirmation.GlobalSeq); err != nil {
 					return err
 				}
-				if !e.hasNewerLocalMutation(ctx, tx, entry) {
+				hasNewerEdit, err := e.showsNewerQueuedEdit(ctx, tx, entry.CollectionID, entry.Key, entry.EventID)
+				if err != nil {
+					return err
+				}
+				if hasNewerEdit {
+					// The event comes back in a pull; without this it would undo the edit.
+					if err := e.markContained(ctx, tx, entry.CollectionID, entry.Key, confirmation.GlobalSeq); err != nil {
+						return err
+					}
+				} else {
 					applied := e.replayEvent(ctx, tx, replayEventInput{
 						EventID: entry.EventID, CollectionID: entry.CollectionID,
 						Type: entry.Type, Key: entry.Key, Payload: entry.Payload,
@@ -339,6 +348,25 @@ func (e *Engine) pushOutbox(ctx context.Context, transport Transport) (PushOutco
 		}
 	}
 	return outcome, errors.Join(outcome.Errors...)
+}
+
+// reloadBaseVersions reads the base versions again after a rejected event moved
+// them in the outbox.
+func (e *Engine) reloadBaseVersions(ctx context.Context, groups []txGroup) error {
+	for _, group := range groups {
+		for index := range group.entries {
+			row, err := scanRow(ctx, e.db,
+				"SELECT base_version FROM "+quoteIdent(e.schema.Outbox())+" WHERE event_id = ?",
+				group.entries[index].EventID)
+			if err != nil {
+				return err
+			}
+			if row != nil {
+				group.entries[index].BaseVersion = nullableText(row, "base_version")
+			}
+		}
+	}
+	return nil
 }
 
 const codePayloadTooLarge = "PAYLOAD_TOO_LARGE"
@@ -421,17 +449,6 @@ func (e *Engine) markOutboxSynced(ctx context.Context, tx Executor, eventID stri
 		"is_synced": int64(1), "sync_status": "synced", "global_seq": globalSeq,
 		"next_attempt_at": nil, "last_error": nil, "last_error_code": nil, "retryable": nil,
 	})
-}
-
-func (e *Engine) hasNewerLocalMutation(ctx context.Context, tx Executor, entry OutboxEntry) bool {
-	row, err := scanRow(ctx, tx,
-		"SELECT * FROM "+quoteIdent(e.schema.RowVersions())+
-			" WHERE collection_id = ? AND key = ?", entry.CollectionID, KeyString(entry.Key))
-	if err != nil || row == nil {
-		return false
-	}
-	version := rowVersionFromRow(row)
-	return version.Version != entry.EventID && version.GlobalSeq == nil
 }
 
 func (e *Engine) handlePushFailure(ctx context.Context, tx Executor, entry OutboxEntry, failure PushFailure) (int, error) {
@@ -540,25 +557,10 @@ func (e *Engine) deadLetterOutbound(ctx context.Context, tx Executor, entry Outb
 	if err := e.deleteOutbox(ctx, tx, entry.EventID); err != nil {
 		return err
 	}
-	if reason == "conflict" {
-		row, err := scanRow(ctx, tx,
-			"SELECT * FROM "+quoteIdent(e.schema.RowVersions())+
-				" WHERE collection_id = ? AND key = ?", entry.CollectionID, KeyString(entry.Key))
-		if err != nil {
-			return err
-		}
-		if row != nil && textValue(row, "version") == entry.EventID {
-			if entry.BaseVersion == nil {
-				_, err = tx.ExecContext(ctx,
-					"DELETE FROM "+quoteIdent(e.schema.RowVersions())+
-						" WHERE collection_id = ? AND key = ?", entry.CollectionID, KeyString(entry.Key))
-			} else {
-				err = e.setRowVersion(ctx, tx, entry.CollectionID, entry.Key, *entry.BaseVersion, nil)
-			}
-			if err != nil {
-				return err
-			}
-		}
+	// For any reason, not just a conflict: the server never took this event, so
+	// a later edit based on it would be refused as stale.
+	if err := e.replaceBaseVersion(ctx, tx, entry.CollectionID, entry.Key, entry.EventID, entry.BaseVersion); err != nil {
+		return err
 	}
 	e.emitHook("onDeadLetter", func() {
 		if e.cfg.Hooks.OnDeadLetter != nil {

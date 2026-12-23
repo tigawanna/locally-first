@@ -140,9 +140,14 @@ func (e *Engine) RetryDeadLetter(ctx context.Context, eventID string) (int, erro
 				if err := e.deleteDeadLetterRow(ctx, tx, entry.EventID); err != nil {
 					return err
 				}
-				if e.hasNewerLocalMutation(ctx, tx, OutboxEntry{
-					CollectionID: entry.CollectionID, Key: entry.Key, EventID: entry.EventID,
-				}) {
+				hasNewerEdit, err := e.showsNewerQueuedEdit(ctx, tx, entry.CollectionID, entry.Key, entry.EventID)
+				if err != nil {
+					return err
+				}
+				if hasNewerEdit {
+					if err := e.markContained(ctx, tx, entry.CollectionID, entry.Key, seq); err != nil {
+						return err
+					}
 					continue
 				}
 				outcome := e.replayEvent(ctx, tx, replayEventInput{
@@ -185,6 +190,10 @@ func (e *Engine) isSuperseded(ctx context.Context, tx Executor, entry DeadLetter
 	}
 	headVersion, err := e.readRowVersion(ctx, tx, entry.CollectionID, entry.Key)
 	if err != nil || headVersion == nil || *headVersion == entry.EventID {
+		return false
+	}
+	// Rejecting the event put the row back at its base; nothing newer arrived.
+	if entry.BaseVersion != nil && *headVersion == *entry.BaseVersion {
 		return false
 	}
 	headSeq, err := e.readGlobalSeq(ctx, tx, entry.CollectionID, entry.Key)
