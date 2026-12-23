@@ -1,0 +1,84 @@
+{
+  "name": "event-sourced-sqlite",
+  "version": "0.1.0",
+  "description": "Event-sourced local-first engine directly on SQLite, with a TanStack DB collection on top (experimental)",
+  "keywords": [
+    "event-sourcing",
+    "expo-sqlite",
+    "local-first",
+    "offline",
+    "offline-first",
+    "opfs",
+    "react-native",
+    "sqlite",
+    "sync",
+    "tanstack-db"
+  ],
+  "bugs": {
+    "url": "https://github.com/tigawanna/locally-first/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tigawanna/locally-first.git",
+    "directory": "packages/event-sourced-sqlite"
+  },
+  "files": [
+    "CHANGELOG.md",
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "bench:browser": "node bench/browser/run.ts",
+    "bench:node": "tsx bench/node.ts",
+    "build": "vp pack",
+    "check-types": "tsgo --noEmit",
+    "check-types:bench": "tsgo --noEmit -p bench",
+    "prepublishOnly": "pnpm run build",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "uuidv7": "^1.2.1"
+  },
+  "devDependencies": {
+    "@journeyapps/wa-sqlite": "^1.7.0",
+    "@repo/typescript-config": "workspace:*",
+    "@tanstack/browser-db-sqlite-persistence": "1.0.0-rc.1.10",
+    "@tanstack/db": "1.0.0-rc.1.10",
+    "@tanstack/oracles": "0.0.9",
+    "@tanstack/react-db": "1.0.0-rc.1.10",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.15.3",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.3",
+    "better-sqlite3": "^13.0.3",
+    "event-sourced-collection": "workspace:*",
+    "fast-check": "^4.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsx": "^4.23.15",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "@tanstack/db": ">=1.0.0-rc.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

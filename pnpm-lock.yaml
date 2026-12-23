@@ -534,6 +534,76 @@ importers:
         specifier: 'catalog:'
         version: 6.0.3
 
+  packages/event-sourced-sqlite:
+    dependencies:
+      uuidv7:
+        specifier: ^1.2.1
+        version: 1.2.1
+    devDependencies:
+      '@journeyapps/wa-sqlite':
+        specifier: ^1.7.0
+        version: 1.7.0
+      '@repo/typescript-config':
+        specifier: workspace:*
+        version: link:../typescript-config
+      '@tanstack/browser-db-sqlite-persistence':
+        specifier: 1.0.0-rc.1.10
+        version: 1.0.0-rc.1.10(@journeyapps/wa-sqlite@1.7.0)(typescript@6.0.3)
+      '@tanstack/db':
+        specifier: 1.0.0-rc.1.10
+        version: 1.0.0-rc.1.10(typescript@6.0.3)
+      '@tanstack/oracles':
+        specifier: 0.0.9
+        version: 0.0.9(fast-check@4.11.1)(vitest@4.1.12)
+      '@tanstack/react-db':
+        specifier: 1.0.0-rc.1.10
+        version: 1.0.0-rc.1.10(react@19.2.7)(typescript@6.0.3)
+      '@types/better-sqlite3':
+        specifier: ^9.6.0
+        version: 9.6.0
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.0
+      '@types/react':
+        specifier: ^19.2.14
+        version: 19.2.17
+      '@types/react-dom':
+        specifier: ^19.2.3
+        version: 19.2.3(@types/react@19.2.17)
+      '@vitejs/plugin-react':
+        specifier: ^5.1.3
+        version: 5.2.0(@voidzero-dev/vite-plus-core@0.2.9(@arethetypeswrong/core@0.18.4)(@types/node@22.20.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.15)(typescript@6.0.3)(unrun@0.2.39)(yaml@2.9.0))
+      better-sqlite3:
+        specifier: ^13.0.3
+        version: 13.0.3
+      event-sourced-collection:
+        specifier: workspace:*
+        version: link:../event-sourced-collection
+      fast-check:
+        specifier: ^4.0.0
+        version: 4.11.1
+      react:
+        specifier: ^19.2.0
+        version: 19.2.7
+      react-dom:
+        specifier: ^19.2.0
+        version: 19.2.7(react@19.2.7)
+      tsx:
+        specifier: ^4.23.15
+        version: 4.23.15
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vite:
+        specifier: npm:@voidzero-dev/vite-plus-core@0.2.9
+        version: '@voidzero-dev/vite-plus-core@0.2.9(@arethetypeswrong/core@0.18.4)(@types/node@22.20.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.15)(typescript@6.0.3)(unrun@0.2.39)(yaml@2.9.0)'
+      vite-plus:
+        specifier: 'catalog:'
+        version: 0.2.9(@arethetypeswrong/core@0.18.4)(@types/node@22.20.0)(@voidzero-dev/vite-plus-core@0.2.9(@arethetypeswrong/core@0.18.4)(@types/node@22.20.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.15)(typescript@6.0.3)(unrun@0.2.39)(yaml@2.9.0))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@26.1.0)(terser@5.48.0)(tsx@4.23.15)(typescript@6.0.3)(unrun@0.2.39)(yaml@2.9.0)
+      vitest:
+        specifier: 4.1.12
+        version: 4.1.12(@types/node@22.20.0)(@vitest/browser-preview@4.1.12)(@voidzero-dev/vite-plus-core@0.2.9(@arethetypeswrong/core@0.18.4)(@types/node@22.20.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.15)(typescript@6.0.3)(unrun@0.2.39)(yaml@2.9.0))(jsdom@26.1.0)
+
   packages/typescript-config: {}
 
   packages/ui:
