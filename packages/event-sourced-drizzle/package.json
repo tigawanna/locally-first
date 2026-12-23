@@ -1,6 +1,6 @@
 {
   "name": "event-sourced-drizzle",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Event-sourced local-first sync engine for Drizzle ORM with extensible inbox/outbox tables (SQLite + PGlite/Postgres)",
   "keywords": [
     "drizzle",
@@ -36,6 +36,7 @@
     "./pg": "./dist/pg.mjs",
     "./react": "./dist/react.mjs",
     "./sqlite": "./dist/sqlite.mjs",
+    "./testing": "./dist/testing.mjs",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -77,18 +78,19 @@
     "typescript": "catalog:"
   },
   "peerDependencies": {
+    "better-sqlite3": ">=11",
     "drizzle-orm": ">=0.45.0",
     "react": ">=18"
   },
   "peerDependenciesMeta": {
+    "better-sqlite3": {
+      "optional": true
+    },
     "react": {
       "optional": true
     }
   },
   "engines": {
     "node": ">=18"
-  },
-  "inlinedDependencies": {
-    "better-sqlite3": "13.0.3"
   }
 }

@@ -268,10 +268,11 @@ Same set as `event-sourced-collection`:
 
 ## Exports
 
-- `event-sourced-drizzle` — `createEventSourcedDrizzle`, `createSqliteEventLogBackend`, protocol types, logger, UUID
+- `event-sourced-drizzle` — `createEventSourcedDrizzle`, protocol types, logger, UUID
 - `event-sourced-drizzle/sqlite` — `defineOutboxTable`, `defineInboxTable`, `createSQLiteAdapter`
 - `event-sourced-drizzle/pg` — Postgres/PGlite equivalents
 - `event-sourced-drizzle/react` — `useManualSync`, `useSyncEnabled`, `formatManualSyncMessage`
+- `event-sourced-drizzle/testing` — `createSqliteEventLogBackend` (needs `better-sqlite3`)
 
 ## Server Compatibility
 
