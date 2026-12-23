@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { createMockSyncBackend } from "../../testing/mock-sync-backend";
-import type { EventSourcedDB } from "../../core/types";
+import type { BackendMismatchPolicy, EventSourcedDB } from "../../core/types";
 import { openTodoDb, type TodoDefs } from "../helpers/node-db";
 
 function createDb(
   sync: ReturnType<typeof createMockSyncBackend>,
-  overrides: { clientId?: string; pushBatchSize?: number } = {},
+  overrides: {
+    clientId?: string;
+    pushBatchSize?: number;
+    backendMismatch?: BackendMismatchPolicy;
+  } = {},
 ): Promise<EventSourcedDB<TodoDefs>> {
   return openTodoDb({
     sync,
@@ -107,7 +111,7 @@ describe("createMockSyncBackend", () => {
       payload: { id: "t1", title: "A", done: false },
     });
 
-    const db = await createDb(backend);
+    const db = await createDb(backend, { backendMismatch: "resetCursor" });
     await db.sync();
     expect(db.getSyncStatus().pullCursor).toBe(1);
 

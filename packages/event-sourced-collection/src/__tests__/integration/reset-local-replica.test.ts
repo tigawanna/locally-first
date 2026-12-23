@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { UnsyncedChangesError } from "../../core/create-event-sourced-db";
-import { BackendMismatchError } from "../../internal/pull";
+import { BackendMismatchError } from "../../internal/backend-identity";
 import { createMockSyncBackend } from "../../testing/mock-sync-backend";
 import {
   makeTodo,

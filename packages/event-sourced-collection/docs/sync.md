@@ -163,10 +163,15 @@ returned. Return `hasMore: true` while another page is available.
 
 `backendId` identifies the event store itself. Without it, wiping the database
 restarts `global_seq` at 1 while clients keep asking after 500 and silently stop
-receiving events. When it changes, the default client policy performs an
-**authoritative local replica rebuild**: clear synced user rows, inbox, and row
-watermarks; issue a new client ID; requeue retained outbox history; then pull from
-zero. Pruned local events cannot be recovered.
+receiving events. Return it on **every** page. When it changes, or goes missing after
+a client has seen it, the default client policy stops with `BackendMismatchError`
+before anything is sent, applied or deleted. An app can opt into a rebuild from the
+new server instead; see [`backendMismatch`](./usage.md#backendmismatch).
+
+The client checks the identity with one small pull before it pushes. If one URL can
+reach more than one server (a local host with a cloud fallback, for example), also
+return `backendId` in the push response. Events accepted by the wrong server then stay
+queued for the right one.
 
 The client fetches at most `maxPullPages` advancing pages (default 1000) and reports
 exported `PullPageLimitError` if the server exceeds that safety limit.

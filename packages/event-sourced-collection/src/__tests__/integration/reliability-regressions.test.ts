@@ -260,7 +260,7 @@ describe("reliability regressions", () => {
   it("removes rows that existed only in a replaced backend", async () => {
     const backend = createMockSyncBackend({ backendId: "one" });
     backend.seed({ collectionId: "todos", key: "remote", payload: makeTodo("remote") });
-    const db = await openTodoDb({ sync: backend });
+    const db = await openTodoDb({ sync: backend, backendMismatch: "resetCursor" });
     await db.sync();
     expect(db.collections.todos.get("remote")).toBeDefined();
 
@@ -290,6 +290,7 @@ describe("reliability regressions", () => {
       persistedCollectionOptions,
       collections: { todos: { getKey: (todo: { id: string }) => todo.id, localOnly: true } },
       sync: backend,
+      backendMismatch: "resetCursor",
     });
     try {
       await second.sync();

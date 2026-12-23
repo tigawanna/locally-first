@@ -159,9 +159,7 @@ try {
     queryBytes: bytes(pendingRows) + bytes(failedRows),
   });
 
-  const loopCursor = await time("pull cursor loop", () =>
-    readPullCursor(db.collections.syncmeta, db.collections.inbox),
-  );
+  const loopCursor = await time("pull cursor loop", () => readPullCursor(db.collections.syncmeta));
   const cursorRows = await time("pull cursor query", () =>
     queryOnce((q) =>
       q

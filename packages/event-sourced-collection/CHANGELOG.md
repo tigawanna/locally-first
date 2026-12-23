@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `eventHistory: "onDemand"` keeps finished events and row watermarks on disk instead of reading them all at startup. With 10,000 pushed rows, opening on Node went from 491 to 100 ms. In the browser it went from 711 to 334 ms, but single inserts take longer to reach the disk there (40 to 143 ms). The default stays `"all"`.
+- `loading: "onDemand"` on a collection reads only the rows your queries ask for. Use it with an indexed `where`; `limit` alone still reads every row. With both options, opening took 33 ms on Node and 152 ms in the browser. See `docs/usage.md` for web and React Native examples.
+- `RowAlreadyExistsError`: an insert into an on-demand collection is rejected when the key is already stored but not in memory. Without this, the insert would overwrite the stored row.
+- New exported type `CollectionLoading`.
+- `PushResponse.backendId` (optional). Return it when one URL can reach more than one server, so events accepted by the wrong server stay queued for the right one.
+
+### Changed
+
+- **Breaking:** `backendMismatch` now defaults to `"fail"` instead of `"resetCursor"`. When a device reaches a server with a different `backendId`, it stops with `BackendMismatchError` and keeps its data and queued changes, instead of rebuilding from the new server and dropping rows that only the old one had. Set `backendMismatch: "resetCursor"` to keep the old behavior, for example if you wipe your development server often. See `docs/usage.md`.
+- **Breaking:** under `"fail"`, a server that stops sending `backendId` after a device has seen one counts as a mismatch. Return it on every pull page. `BackendMismatchError.received` and the `onBackendMismatch` hook's `received` can now be `null` for this case.
+- Under `"fail"`, a sync with something to push makes one small extra pull first, to check the server.
+- Local writes, pushes and pulls are stored in groups instead of row by row. In the browser with 10,000 rows, pushing 100 new events takes 1.6 s (before, none were sent within 30 s), pulling 100 takes 0.6 s, and adding 100 rows in one call went from 1.4 s to 0.1 s right after opening and 0.6 s after earlier writes. Importing 10,000 rows went from 98 s to 11 s, or 5 s with 100 rows per call.
+- A push records its attempt once per batch, just before that batch is sent. Batches that are never sent, because an earlier one failed, no longer use up an attempt.
+- The internal `outbox` and `inbox` collections have fewer indexes. Your own queries that filter or sort them by `collectionId`, `timestamp`, `nextAttemptAt`, `localSeq` or `globalSeq` still work, but scan the rows.
+
+### Fixed
+
+- Editing a row while an earlier edit of it is being pushed no longer undoes the new edit. The older edit came back from the server and replaced the newer one on screen, and the next edit then made that loss permanent. The same happened when the answer to a push was lost. `RowVersionEntry` has a new optional field, `appliedGlobalSeq`, to prevent this; existing databases need no migration.
+- Inserting several rows in one call, then deleting one, adding it again and editing it, no longer drops the other rows' inserts from the outbox. They stayed on the device but were never sent.
+- Removing an optional field from a row now removes it on other devices too. Before, they kept the old value.
+- A crash while queued edits are being merged no longer restores both the merged edit and its parts, and no longer drops half of an edit that covers several rows.
+- With `conflictDetection`, a device no longer gets a `CONFLICT` for its own edits after `compact()`, after a crash during a merge, or when the connection dropped right after the server accepted a push.
+- With `conflictDetection`, an edit the server rejects for any reason, such as failed validation, no longer blocks the row. Before, every later edit of that row was refused as a `CONFLICT`. The same happened after `retryDeadLetter()` succeeded, and when the app was closed during `compact()`. An edit made while the rejected one was being sent, or already queued behind it, is now accepted too.
+- `compact()` no longer drops a delete that the server still needs. This happened when the row came from another device, when its sent events had been removed with `pruneSyncedEvents()`, and when its insert was sent but the answer never arrived. The row disappeared on this device but stayed on the server and on every other device. Released versions, including 0.1.0, have this bug.
+- `backendMismatch: "fail"` no longer loses changes. The server was only checked after the push, so queued changes were sent to the wrong server and marked synced, and the right server never got them. The server is now checked before anything is sent, on every pulled page, and before `retryDeadLetter()` pushes.
+- Opening a browser database right after reloading the page during a large write no longer fails with `sqlite3_open_v2`. The previous page can hold the file for a moment, so the open now retries for up to 5 seconds.
+- The first open after many writes no longer slows down with the square of their number. Startup recovery now marks (or discards) all prepared outbox rows in one call instead of one call per row. With 10,000 new rows on Node, opening went from 52 s to 1.4 s.
+
 ## [0.1.0] - 2026-12-22
 
 This release moves the package to TanStack DB 1.0. It was tested against

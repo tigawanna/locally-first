@@ -1,6 +1,6 @@
 import { throwIfAborted } from "../../internal/abort";
+import { dueOutboxEntries } from "../../internal/collection-queries";
 import { pullInbox } from "../../internal/pull";
-import { recoverOutbox } from "../../internal/outbox-recovery";
 import { pushOutbox } from "../../internal/push";
 import { replayInbox } from "../../internal/replay";
 import { readPullCursor, readSyncMeta, writeSyncOutcome } from "../../internal/sync-meta";
@@ -13,16 +13,19 @@ import type { SyncRuntime } from "./runtime";
 export function createSyncCycle(deps: SyncRuntime) {
   const {
     outbox,
-    journal,
     inbox,
     deadletter,
     rowversions,
     syncmeta,
     transport,
+    backendGuard,
     clientId,
     replayContext,
     replayTargets,
     syncedCollections,
+    storedRows,
+    recoverPreparedWrites,
+    loadEventQueues,
     emit,
     log,
     retry,
@@ -44,6 +47,7 @@ export function createSyncCycle(deps: SyncRuntime) {
     notifyStatus,
     statusListeners,
     getOutboxCounts,
+    seq,
   } = deps;
 
   /** Logs a sync failure, emits `onSyncError`, and returns it as an `Error`. */
@@ -58,7 +62,7 @@ export function createSyncCycle(deps: SyncRuntime) {
   function readBatchVerdict() {
     let pendingCount = 0;
     let oldestPendingAt: number | null = null;
-    for (const entry of outbox.state.values()) {
+    for (const entry of outbox.values()) {
       if (entry.sync) continue;
       pendingCount++;
       if (oldestPendingAt === null || entry.timestamp < oldestPendingAt) {
@@ -74,17 +78,17 @@ export function createSyncCycle(deps: SyncRuntime) {
     });
   }
 
+  function hasEventsToPush(): boolean {
+    return dueOutboxEntries(outbox, Date.now()).some(
+      (entry) => !replayContext.localOnlyIds.has(entry.collectionId),
+    );
+  }
+
   /** Pushes the outbox, pulls the inbox, and pushes again if a backend reset requeued history. */
   async function pushPull(label: string, options: SyncOptions = {}): Promise<SyncResult> {
     throwIfAborted(options.signal);
-    await outbox.preload();
-    await inbox.preload();
-    await recoverOutbox({
-      journal,
-      outbox,
-      targets: replayTargets,
-      rowversions,
-    });
+    await loadEventQueues();
+    await outboxGate.run(recoverPreparedWrites);
 
     const errors: Error[] = [];
     let pushed = 0;
@@ -96,7 +100,7 @@ export function createSyncCycle(deps: SyncRuntime) {
     let batchHold: SyncBatchLimitError | null = null;
 
     async function runPush(): Promise<void> {
-      if (!transport?.push) {
+      if (!backendGuard.push) {
         log.debug(`${label} push skipped: no push transport configured`);
         return;
       }
@@ -107,7 +111,7 @@ export function createSyncCycle(deps: SyncRuntime) {
           outbox,
           deadletter,
           rowversions,
-          push: transport.push,
+          push: backendGuard.push,
           batchSize: getPushLimits().pushBatchSize,
           maxBytes: getPushLimits().maxPushBytes,
           retry,
@@ -118,6 +122,7 @@ export function createSyncCycle(deps: SyncRuntime) {
           sendPrevious,
           sendBaseVersion: conflictDetection,
           replayContext,
+          storedRows,
           excludedCollectionIds: replayContext.localOnlyIds,
           signal: options.signal,
         });
@@ -134,8 +139,16 @@ export function createSyncCycle(deps: SyncRuntime) {
     }
 
     const verdict = readBatchVerdict();
+    let backendVerified = true;
     if (verdict.allowed) {
-      await runPush();
+      try {
+        if (hasEventsToPush()) await backendGuard.verifyBeforePush(options.signal);
+      } catch (err) {
+        // The pull would ask the same server the same question.
+        backendVerified = false;
+        errors.push(recordError("pull", label, err));
+      }
+      if (backendVerified) await runPush();
     } else {
       batchHold = new SyncBatchLimitError(verdict);
       log.info("push held by syncBatch", {
@@ -148,7 +161,9 @@ export function createSyncCycle(deps: SyncRuntime) {
     let requeued = 0;
 
     try {
-      if (transport?.pull) {
+      if (!backendVerified) {
+        log.debug(`${label} pull skipped: the backend could not be verified`);
+      } else if (transport?.pull) {
         const outcome = await pullInbox({
           outbox,
           inbox,
@@ -162,6 +177,7 @@ export function createSyncCycle(deps: SyncRuntime) {
           context: replayContext,
           syncedCollections,
           replayTargets,
+          storedRows,
           signal: options.signal,
         });
         pulled = outcome.pulled;
@@ -196,6 +212,7 @@ export function createSyncCycle(deps: SyncRuntime) {
         syncmeta,
         stampLastSync ? Date.now() : null,
         errors[0]?.message ?? null,
+        seq.value,
       );
     }
 
@@ -249,7 +266,7 @@ export function createSyncCycle(deps: SyncRuntime) {
         return emptyResult();
       }
 
-      await outbox.preload();
+      await loadEventQueues();
 
       return withLock(
         () =>
@@ -275,21 +292,15 @@ export function createSyncCycle(deps: SyncRuntime) {
   function manualSync(options: SyncOptions = {}): Promise<ManualSyncResult> {
     return runExclusive(async () => {
       throwIfAborted(options.signal);
-      await outbox.preload();
+      await loadEventQueues();
 
       return withLock<ManualSyncResult>(
         () =>
           tracked("manualSync", async () => {
             log.info("manual sync started");
 
-            await outbox.preload();
-            await inbox.preload();
-            await recoverOutbox({
-              journal,
-              outbox,
-              targets: replayTargets,
-              rowversions,
-            });
+            await loadEventQueues();
+            await outboxGate.run(recoverPreparedWrites);
 
             let result: SyncResult = emptyResult();
 
@@ -344,8 +355,8 @@ export function createSyncCycle(deps: SyncRuntime) {
       isSynced: pendingCount === 0,
       pendingCount,
       failedCount,
-      deadLetterCount: deadletter.state.size,
-      pullCursor: readPullCursor(syncmeta, inbox),
+      deadLetterCount: deadletter.size,
+      pullCursor: readPullCursor(syncmeta),
       backendId: stored.backendId,
       lastSyncAt: stored.lastSyncAt,
       lastError: stored.lastError,

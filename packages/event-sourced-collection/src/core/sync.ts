@@ -100,6 +100,7 @@ export function normalizePushResponse(
   return {
     confirmed: response.confirmed,
     failed: response.failed,
+    backendId: response.backendId,
   };
 }
 

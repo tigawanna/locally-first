@@ -566,7 +566,6 @@ describe("dead-letter queue", () => {
     });
 
     await db.collections.todos.insert(makeTodo("t1")).when("settled");
-    const insertId = outboxRows(db)[0]!.eventId;
 
     await db.collections.todos
       .update("t1", (draft) => {
@@ -580,8 +579,8 @@ describe("dead-letter queue", () => {
     await db.sync();
 
     expect(deadLetterRows(db)).toHaveLength(2);
-    // Rejected update must not leave its eventId as the optimistic head.
-    expect(db.collections.rowversions.get("todos::t1")?.version).toBe(insertId);
+    // The server has neither event, so the next edit must not be based on one.
+    expect(db.collections.rowversions.has("todos::t1")).toBe(false);
   });
 });
 
@@ -629,15 +628,17 @@ describe("pull", () => {
 
   it("skips events that originated locally without re-applying them", async () => {
     let echoEventId: string | null = null;
-    let echoed = false;
+    let received = false;
     const db = await createDb({
       sync: {
-        push: async (events) => ({
-          confirmed: events.map((event) => ({ eventId: event.eventId, globalSeq: 1 })),
-        }),
-        pull: async () => {
-          if (echoed || !echoEventId) return { events: [], cursor: "1", hasMore: false };
-          echoed = true;
+        push: async (events) => {
+          received = true;
+          return { confirmed: events.map((event) => ({ eventId: event.eventId, globalSeq: 1 })) };
+        },
+        pull: async (since) => {
+          if (since >= 1 || !received || !echoEventId) {
+            return { events: [], cursor: String(since), hasMore: false };
+          }
           return {
             events: [makeServerEvent(1, "t1", echoEventId)],
             cursor: "1",
@@ -1095,6 +1096,7 @@ describe("backend identity", () => {
     const sinceCalls: number[] = [];
 
     const db = await createDb({
+      backendMismatch: "resetCursor",
       sync: {
         push: noPush,
         pull: async (since) => {
@@ -1540,6 +1542,7 @@ describe("lifecycle hooks", () => {
     let backendId = "one";
 
     const db = await createDb({
+      backendMismatch: "resetCursor",
       hooks: {
         onDeadLetter: (entry) => events.push(`dead:${entry.reason}`),
         onSyncError: ({ phase, error }) => events.push(`error:${phase}:${error.message}`),

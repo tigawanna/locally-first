@@ -46,11 +46,14 @@ export type UnknownEventHandling = "skip" | "fail";
  * What to do when the server reports a different backend identity than the one
  * this client last synced with — typically a wiped or swapped database.
  *
- * - `resetCursor` (default) rebuilds the local replica: clears materialized
- *   synced rows and row watermarks, issues a new client id, requeues retained
- *   non-local-only history, and pulls from zero. Events already removed by
+ * - `fail` (default) stops the sync with a `BackendMismatchError`. Nothing is
+ *   pushed, pulled or deleted, and unsynced changes stay queued. Syncing resumes
+ *   by itself when the known backend is back.
+ * - `resetCursor` rebuilds the local replica: clears materialized synced rows
+ *   and row watermarks, issues a new client id, requeues retained
+ *   non-local-only history, and pulls from zero. Rows that only the old backend
+ *   had are removed from this device, and events already removed by
  *   {@link PruneOptions | pruning} cannot be re-uploaded.
- * - `fail` surfaces an error and leaves the cursor alone.
  * - `ignore` carries on with the old cursor, which will usually mean the client
  *   silently never pulls again.
  */
@@ -196,6 +199,11 @@ export type SyncMetaEntry = {
   syncEnabled?: boolean | null;
   lastSyncAt: number | null;
   lastError: string | null;
+  /**
+   * Next `localSeq` when the last sync ended, so above every finished event.
+   * Missing on rows written by older versions.
+   */
+  nextLocalSeq?: number;
 };
 
 /** Last known version of a row, used to author `baseVersion` on new mutations. */
@@ -204,7 +212,14 @@ export type RowVersionEntry = {
   collectionId: string;
   key: string | number;
   version: string;
+  /** Server sequence of `version`. Null while `version` is a local edit the server has not confirmed. */
   globalSeq: number | null;
+  /**
+   * Highest server sequence this row already contains. A local edit keeps it,
+   * so an older event that is pulled again cannot overwrite that edit. Absent
+   * on rows stored by versions before this field existed.
+   */
+  appliedGlobalSeq?: number | null;
 };
 
 export type ServerEvent = {
@@ -237,6 +252,12 @@ export type PushFailure = {
 export type PushResponse = {
   confirmed: ReadonlyArray<PushConfirmation>;
   failed?: ReadonlyArray<PushFailure>;
+  /**
+   * The same identity as {@link PullResponse.backendId}. Optional. Send it when
+   * one transport can reach more than one server, so events accepted by the
+   * wrong one stay queued under `backendMismatch: "fail"`.
+   */
+  backendId?: string;
 };
 
 /**
@@ -504,7 +525,28 @@ export type CollectionDef<TState = object, TKey extends string | number = string
    * overwrite local rows. Outbox entries queued before the switch are dropped.
    */
   localOnly?: boolean;
+  /**
+   * When rows are read into memory. Defaults to `"all"`: every row is loaded
+   * before the database opens, so `collection.get()` and `collection.state` see
+   * everything.
+   *
+   * With `"onDemand"`, opening reads no rows. Each live query or `queryOnce`
+   * reads the rows its `where` matches, so the query decides how much to load.
+   * `limit` alone does not help: SQLite still reads every row the `where`
+   * matches. Use it for large collections the first screen does not need in full.
+   *
+   * What changes for the app:
+   * - `get()`, `has()`, `size` and `state` only see rows an active query loaded.
+   *   To check whether a row exists, use `queryOnce`.
+   * - `update()` and `delete()` need the row to be loaded by an active query.
+   * - `insert()` rejects with {@link RowAlreadyExistsError} when the key is
+   *   already stored, even if the row is not in memory.
+   */
+  loading?: CollectionLoading;
 };
+
+/** See {@link CollectionDef.loading}. */
+export type CollectionLoading = "all" | "onDemand";
 
 export type InferState<T> = T extends { getKey: (state: infer S) => string | number }
   ? [S] extends [never]
@@ -524,6 +566,7 @@ type CollectionDefConstraint = {
   getKey: (state: never) => string | number;
   schemaVersion?: number;
   localOnly?: boolean;
+  loading?: CollectionLoading;
   indexes?: ReadonlyArray<{
     select: (row: never) => unknown;
     name?: string;
@@ -751,7 +794,8 @@ export type EventSourcedHooks = {
   onDeadLetter?: (entry: DeadLetterEntry) => void;
   onBackendMismatch?: (context: {
     expected: string | null;
-    received: string;
+    /** `null` when the server stopped reporting an identity. */
+    received: string | null;
     policy: BackendMismatchPolicy;
   }) => void;
 };
@@ -797,6 +841,21 @@ export interface EventSourcedSharedOptions {
    * Distinct from `eventSchemaVersion`, which stamps events on the wire.
    */
   schemaVersion?: number;
+  /**
+   * How much finished event history is read into memory at startup.
+   *
+   * `"all"` (the default) loads every row of `outbox`, `inbox` and
+   * `rowversions`. `"onDemand"` loads only events that still need work and
+   * reads the rest from disk when the engine needs it. Opening then no longer
+   * slows down with history. In the browser, pushing a few edits is faster too,
+   * but each edit takes longer to reach the disk. React Native and Node do not
+   * have that cost.
+   *
+   * With `"onDemand"`, `db.collections.outbox`, `inbox` and `rowversions` hold
+   * only part of the stored rows. Use `queryOnce` or a live query to read
+   * history instead of `state`, `get()` or `size`.
+   */
+  eventHistory?: CollectionLoading;
   /**
    * `true` enables the built-in console logger; pass an {@link EventSourcedLogger}
    * to route logs elsewhere. Defaults to off.
@@ -914,8 +973,8 @@ export interface EventSourcedSharedOptions {
   syncBatch?: SyncBatchOptions;
   /**
    * What to do when the server reports a different `backendId` than last sync
-   * (wiped or swapped database). Defaults to `"resetCursor"`: rebuild local
-   * materialized state and pull authoritatively from zero. See
+   * (wiped or swapped database). Defaults to `"fail"`: stop with a
+   * `BackendMismatchError` before anything is sent or changed. See
    * {@link BackendMismatchPolicy}.
    */
   backendMismatch?: BackendMismatchPolicy;

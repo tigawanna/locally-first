@@ -86,7 +86,9 @@ src/
 │   ├── pull.ts                  # pagination, watermarks, backend rebuild, page limit
 │   ├── replay.ts                # upcast, acceptMutations, row watermarks
 │   ├── outbox-recovery.ts       # prepared writes + hidden journal reconciliation
-│   ├── outbox-transaction.ts    # atomic outbox inserts/deletes
+│   ├── outbox-transaction.ts    # one transaction for a group of row changes
+│   ├── stored-rows.ts           # reads rows of on-demand collections from disk
+│   ├── event-queues.ts          # keeps unfinished events in memory
 │   ├── compact-outbox.ts        # full-row chain folding
 │   ├── sync-meta.ts             # cursor, backend/client identity, durable preference
 │   └── abort.ts                 # signal checks + abort-aware transport promises
@@ -134,20 +136,23 @@ sync({ signal? }) / manualSync({ signal? })
                  │    due = !sync && syncStatus=pending && retry window open
                  │    batch whole txId groups by count and optional maxPushBytes
                  │    for each batch:
-                 │      stamp attemptCount / lastAttemptAt
+                 │      stamp attemptCount / lastAttemptAt (one write per batch)
                  │      transport.push(events, { signal })
-                 │      confirmed → sync=true + replay/advance row watermark
+                 │      confirmed → sync=true + advance row watermark (one write each per batch)
+                 │                  rewrite the row only if it does not show the event already
                  │      failed retryable → nextAttemptAt = now + backoff
                  │      failed hard / maxAttempts → deadletter, onDeadLetter
                  │      transport throw/abort → stop with completed progress kept
-                 └─ pullInbox
+                 └─ pullInbox (skipped when the backend check before the push failed)
                       since = max(0, syncmeta.pullCursor - pullOverlap)
                       for each page (maxPullPages, default 1000):
                         reconcile backendId
+                          → fail (default): stop, nothing applied
                           → resetCursor: authoritative local replica rebuild
                         local-origin echo + watermark already applied → record/skip
                         event at/below row watermark → skip
-                        insert inbox row → replayEvent → resolve + advance watermark
+                        insert inbox rows → apply rows → advance watermarks → resolve
+                          (one write each per run of events for different rows)
                         replay threw → bump inbox attemptCount
                           → under budget: halt, retry next sync
                           → budget spent: inbound deadletter, cursor advances
@@ -243,9 +248,15 @@ preference), `rowversions` (always-on per-row event/sequence watermarks), and hi
 
 The mutation hooks (which append to the outbox) only fire on user-initiated writes. `acceptMutations` applies and persists rows without invoking those handlers, so replaying a pulled event never re-appends it to the outbox. This removes the need for the old global `isSyncing` boolean and its associated race window — there is no longer a guard that could drop a concurrent user mutation.
 
-**Idempotent recovery:** The inbox `sync` flag records whether an event is resolved, and `rowversions.globalSeq` records the highest server sequence applied to each row. Events at or below the row watermark are skipped, so replay is order-independent and same-row concurrent edits converge. On startup, unresolved inbox rows are replayed after prepared outbox/journal recovery.
+**Idempotent recovery:** The inbox `sync` flag records whether an event is resolved, and `rowversions.appliedGlobalSeq` records the highest server sequence applied to each row. Events at or below the row watermark are skipped, so replay is order-independent and same-row concurrent edits converge. On startup, unresolved inbox rows are replayed after prepared outbox/journal recovery.
+
+**Rows are replaced, not merged.** TanStack merges an `update` into the stored row, which would keep a field the other device removed. Replay therefore passes every non-delete event as an `insert`, and collections use `rowUpdateMode: "full"`. Hooks and logs still report the event's own type.
 
 **Tradeoff:** A user mutation made during an in-flight pull is appended to the outbox immediately and will be pushed on the next sync — there is no longer any window where it is silently skipped.
+
+---
+
+**Events are applied in runs.** `replayDistinctRows` takes the longest run of events that touch different rows (up to 500), writes the rows per collection, then their watermarks, then marks the events resolved. A second event for the same row starts a new run, so each row still sees its events in server order. If a bulk write fails, the run is applied one event at a time, so one bad event is found and retried or dead-lettered exactly as before.
 
 ---
 
@@ -388,7 +399,7 @@ await client.query("SELECT pg_advisory_xact_lock($1)", [EVENTS_SEQ_LOCK]);
 await client.query("COMMIT");
 
 // PULL
-// backendId change → client resets cursor after a DB wipe
+// backendId change → client stops, or rebuilds if it opted into resetCursor
 // xmin ceiling → don't serve sequences still in flight
 WHERE global_seq > $since
   AND global_seq < pg_snapshot_xmin(pg_current_snapshot())
@@ -467,10 +478,32 @@ event stays unresolved and is retried on every sync.
 ### 12. Row Watermarks Always Run; Conflict Detection Controls the Wire
 
 **Decision:** Every synced collection maintains a `rowversions` entry containing the
-current event ID and highest applied `globalSeq`. Local writes record an event ID
-without a sequence; push confirmation and remote replay advance the watermark.
-Replay skips events at or below it. This makes replay order-independent and fixes
-same-row concurrent-edit convergence.
+current event ID, its `globalSeq`, and `appliedGlobalSeq`, the highest server sequence
+the row contains. Local writes record an event ID without a `globalSeq` but keep
+`appliedGlobalSeq`; push confirmation and remote replay advance it. Replay skips
+events at or below it. This makes replay order-independent and fixes same-row
+concurrent-edit convergence.
+
+**Why two sequences:** with only `globalSeq`, a local edit erased what the row had
+already received. The echo of an older edit then looked new and undid the edit made
+while that older one was being pushed. When a push answer is lost, the echo arrives
+before the confirmation; pull then raises `appliedGlobalSeq` without replaying if a
+newer edit of the row is still queued.
+
+**Sent means maybe stored:** an event with a `lastAttemptAt` may be on the server even
+though no answer arrived. `compact()` never drops one as if the server had not seen
+it, and with conflict detection a new edit is not folded into it. Nor does a missing
+event prove anything: pruned events and rows pulled from another device leave none in
+the outbox. `compact()` therefore drops a deleted row only when its unsent insert is
+still queued, and otherwise keeps one delete. When compaction
+does replace an event, later queued events and the row head move to the replacement,
+so a device cannot conflict with itself.
+
+**A row with queued edits points at its newest one.** The outbox and `rowversions` are
+written in separate commits, so a crash can leave a version that names an event that is
+gone. Startup recovery restores this rule. Where an event is dropped entirely, by
+`compact()` or a rejection, queued edits based on it move back too, and the version moves back first, because recovery cannot guess
+the version before it.
 
 `baseVersion` is captured locally for every mutation so recovery can restore the
 previous watermark. `conflictDetection` controls only whether push sends that value
@@ -603,8 +636,21 @@ dead-lettered with `PAYLOAD_TOO_LARGE` rather than sent.
 ### 15. Backend Identity Guards Against a Reset Server
 
 **Decision:** The pull response may carry a `backendId`. The client stores the first
-one and compares on later syncs. On mismatch the default `resetCursor` policy performs
-an authoritative local replica rebuild, not merely a cursor reset.
+one and compares on later syncs. On mismatch the default `fail` policy stops the sync
+before anything is sent, applied or deleted. The opt-in `resetCursor` policy performs an
+authoritative local replica rebuild, not merely a cursor reset.
+
+**Checked before the push.** Under `fail`, a sync with events to push first asks the
+server for its identity with a pull from the current cursor. Checking only in the pull
+that follows a push is too late: the events are already on the wrong server and marked
+synced, so the right one never receives them. All pushes, `retryDeadLetter()` included,
+go through `internal/backend-identity.ts`. An answer without `backendId` counts as a
+mismatch once an identity is known. A push response may carry `backendId` as well, which
+covers a transport that changes servers between two requests.
+
+**Why `fail` is the default:** with one cloud server a changed identity nearly always
+meant a rebuilt database. With hosts on a local network it can also mean a stranger's or
+an empty host, and a rebuild from that one deletes rows other devices wrote.
 
 The rebuild removes materialized rows from synced user collections through the
 replay path (so no delete events are authored), clears inbox and row watermarks,
@@ -619,11 +665,12 @@ materialized forever. A restored-from-backup server also needs writes made since
 backup; requeuing retained outbox history uploads them. Push is idempotent by
 `eventId`, so re-uploading to a restored backend is safe.
 
-The mismatch is discovered during pull, after the first push pass. `pushPull` runs a
+Under `resetCursor` the mismatch is discovered during pull, after the first push pass. `pushPull` runs a
 second push pass when the rebuild requeues anything, so one `sync()` can recover.
 
 **Tradeoff:** events already removed by `pruneSyncedEvents` cannot be re-uploaded.
-Servers that omit `backendId` skip the check rather than guessing.
+Servers that never send `backendId` skip the check rather than guessing. `fail` costs one
+extra request per sync that has something to push.
 
 ---
 
@@ -681,6 +728,72 @@ need; the rare cases that genuinely want to transform data already have
 
 **Tradeoff:** you cannot veto a mutation from a hook. Validate before calling
 `insert`/`update`/`delete` instead.
+
+---
+
+### 19. Loading On Demand Never Reads "Not In Memory" As "Does Not Exist"
+
+**Decision:** `eventHistory: "onDemand"` and a collection's `loading: "onDemand"` use
+TanStack DB's on-demand sync mode. Every place in the engine that acts on a missing
+row asks `stored-rows.ts`, which reads by key from SQLite, instead of `collection.get()`.
+
+**Why:** the collections were written to be read in full. With part of the rows in
+memory, a missing row looks like a deleted one, and the engine would lose data:
+
+- Startup recovery would discard valid prepared events, because the row they wrote
+  is not loaded.
+- A missing watermark would let an old server event overwrite a newer row, and
+  would send edits without a `baseVersion`.
+- A missing inbox row would replay an event that is already resolved.
+- `resetLocalReplica()` and a backend rebuild would leave rows behind.
+- New events could get a lower `localSeq` than stored ones.
+- An app that seeds defaults would overwrite the stored row. TanStack accepts such an
+  insert, so the mutation hook checks the disk and throws `RowAlreadyExistsError`.
+
+`__tests__/integration/on-demand-loading.test.ts` and `on-demand-history.test.ts`
+cover these. Each case was seen to fail before its protection was written.
+
+**How history works on demand:** a live query on `sync = false` keeps unfinished
+events in memory, so push and recovery still read them directly. Finished events are
+loaded by the queries that need them (compaction, pruning, a backend rebuild). Row
+watermarks are never kept in memory. `localSeq` starts from the clock, which is above
+any stored value, or from the number the last sync saved in `syncmeta`, whichever is
+higher, so a clock that was set back cannot reuse old numbers.
+
+**What it costs:** in the browser, TanStack reads the active queries of an on-demand
+collection again after every commit (see decision 20). Edits therefore take longer to
+reach the disk, and longer still when thousands of events are waiting to be pushed.
+That is why `"all"` stays the default.
+
+---
+
+### 20. One Write Per Group of Rows
+
+**Decision:** the engine groups row changes into one transaction per collection: per
+edit, per push batch, per pulled run. It never awaits a write per row.
+
+**Why:** every settled transaction is a SQLite commit. In the browser it costs more
+than that. TanStack's browser coordinator sends each commit back to the tab that made
+it. If the commit changed rows that already existed, or has more than 128 rows, the tab
+reads that whole collection again and rebuilds its indexes (seen in
+`1.0.0-rc.1.10`, `invalidateFromTargetedTxUnsafe`). The cost of one write therefore
+grows with the size of the collection. Node and React Native use a different
+coordinator and do not pay it.
+
+This has three consequences for changes to the engine:
+
+- Do not write a row that would not change. A confirmed push skips the domain row when
+  it already shows the event.
+- Keep internal indexes few. Each one is rebuilt on every reload. `outbox` has `by-key`
+  and `by-sync`, `inbox` has `by-sync`; ordering and time filters run on what those leave.
+- Read unfinished events from memory (`unsyncedOutboxEntries`). They are always loaded,
+  and a query copies each one.
+- Do not scan a whole collection per row. `localSeq` comes from a counter, not a scan.
+
+Crash safety is unchanged. The outbox and its journal are still written before the
+domain rows, and each push batch is stored before the next one is sent.
+
+`apps/bench-web` measures all of this in a real browser.
 
 ---
 
@@ -879,13 +992,13 @@ const pending = await queryOnce((q) =>
 
 **When the in-memory loop stays.** A `queryOnce` call builds a result set. That is the right read when a predicate drops most rows (due outbox, pending inbox, one row's unsynced chain). It is the wrong read when the code already walks every row for a max, a count, or a list of keys. Those loops do not allocate a filtered array. Replacing them was measured on 15 Oct 2026 with `pnpm exec tsx scripts/probe-remaining-scans.ts` (5,500 outbox rows, 2,000 inbox rows, 1,500 todos, `localSeq` and `globalSeq` indexed):
 
-| Function                          | Loop                      | `queryOnce`                                                                                                                      |
-| --------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `nextLocalSeq`                    | 4.1 ms                    | 22.6 ms. `orderBy` + `limit(1)` still returns one full outbox row. Without the index, TanStack loads the whole collection first. |
-| `getSyncStatus`                   | 5.0 ms for both counts    | 86 ms + 13 ms for two `count()` queries. Counts matched.                                                                         |
-| `readPullCursor`                  | 1.5 ms                    | 19.9 ms. The max matched. The persisted cursor is still the floor; inbox rows only raise it.                                     |
-| Delete-all in `resetLocalReplica` | key iterator, no row copy | 5,500 full rows, about 2.8 MB                                                                                                    |
-| `compact()`                       | outbox keys only          | A live row with no outbox events has nothing to fold, so the collection key set is not walked.                                   |
+| Function                           | Loop                      | `queryOnce`                                                                                                                      |
+| ---------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `nextLocalSeq` (once, at open)     | 4.1 ms                    | 22.6 ms. `orderBy` + `limit(1)` still returns one full outbox row. Without the index, TanStack loads the whole collection first. |
+| `getSyncStatus`                    | 5.0 ms for both counts    | 86 ms + 13 ms for two `count()` queries. Counts matched.                                                                         |
+| `ensurePullCursor` (once, at open) | 1.5 ms                    | 19.9 ms. The max matched. The stored cursor is still the floor; inbox rows only raise it.                                        |
+| Delete-all in `resetLocalReplica`  | key iterator, no row copy | 5,500 full rows, about 2.8 MB                                                                                                    |
+| `compact()`                        | outbox keys only          | A live row with no outbox events has nothing to fold, so the collection key set is not walked.                                   |
 
 Do not convert these five because a caller can `await`. The query is the extra copy.
 
@@ -958,6 +1071,12 @@ application. Do not treat it as a production sync backend.
 
 ## Testing notes
 
+- `src/__tests__/oracles/` holds rules that must hold for every history, checked with
+  [TanStack Oracles](https://github.com/TanStack/oracles) on random edits, syncs, outages
+  and crashes. Add a history that broke something to `risky-histories.ts`. After a change
+  to push, pull, replay, recovery or compaction, search longer than the test run does:
+  `ORACLE_RUNS_MULTIPLIER=20 pnpm exec vp test run src/__tests__/oracles --testTimeout 500000`.
+  The same histories run against `event-sourced-sqlite`.
 - Prefer `createMockSyncBackend()` from `event-sourced-collection/testing` over
   hand-rolled transports: it assigns `globalSeq`, dedupes by `eventId`, paginates,
   and can inject outages / rejections / backend resets.

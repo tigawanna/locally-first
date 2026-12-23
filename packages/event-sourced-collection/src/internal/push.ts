@@ -19,9 +19,22 @@ import {
   PAYLOAD_TOO_LARGE_ERROR_CODE,
 } from "./constants";
 import type { EmitHook } from "./hooks";
-import { replayEvent, restoreRowVersionIfHead, rowVersionId } from "./replay";
+import {
+  appliedGlobalSeqOf,
+  lookUpRowVersions,
+  recordRowVersions,
+  replayDistinctRows,
+  restoreRowVersionIfHead,
+  rowVersionId,
+  takeDistinctRows,
+  type RowVersionChange,
+} from "./replay";
 import { dueOutboxEntries } from "./collection-queries";
+import { rebaseQueuedEvents } from "./compact-outbox";
+import { rowShowsEvent } from "./json-equal";
 import type { OutboxWriteGate } from "./outbox-gate";
+import { runCollectionTransaction } from "./outbox-transaction";
+import type { StoredRows } from "./stored-rows";
 import type { ReplayContext, ResolvedRetryConfig } from "./types";
 
 export type PushOutcome = {
@@ -53,6 +66,7 @@ export type PushArgs = {
   /** Include locally captured row versions on the wire. */
   sendBaseVersion: boolean;
   replayContext: ReplayContext;
+  storedRows: StoredRows;
   excludedCollectionIds: ReadonlySet<string>;
   signal?: AbortSignal;
 };
@@ -103,6 +117,7 @@ export async function deadLetter(
   emit: EmitHook,
   log: EventSourcedLogger,
   rowversions?: Collection<RowVersionEntry, string>,
+  storedRows?: StoredRows,
 ): Promise<void> {
   const record: DeadLetterEntry = {
     eventId: entry.eventId,
@@ -130,18 +145,26 @@ export async function deadLetter(
     await deadletter.insert(record).when("settled");
   }
 
-  if (outbox.has(entry.eventId)) {
-    await outbox.delete(entry.eventId).when("settled");
-  }
-
-  if (reason === "conflict" && rowversions) {
+  // Before the event leaves the outbox: after a crash in between, the event is
+  // sent and rejected again. The other way round, the head would name an event
+  // that is gone, and every later edit of the row would be refused as stale.
+  if (rowversions) {
     await restoreRowVersionIfHead(
       rowversions,
       entry.collectionId,
       entry.key,
       entry.eventId,
       entry.baseVersion ?? null,
+      storedRows,
     );
+  }
+
+  if (outbox.has(entry.eventId)) {
+    // An edit made before the answer arrived is based on this event too.
+    await runCollectionTransaction(outbox, () => {
+      rebaseQueuedEvents(outbox, outbox.values(), entry.eventId, entry.baseVersion ?? null);
+      outbox.delete(entry.eventId);
+    });
   }
 
   log.warn("event dead-lettered", {
@@ -159,7 +182,7 @@ export async function deadLetter(
 /** All events of one transaction, plus the JSON bytes they add to a request body. */
 type TxGroup = { entries: OutboxEntry[]; bytes: number };
 
-type Batch = { groups: TxGroup[]; count: number; bytes: number };
+type Batch = { groups: TxGroup[]; count: number; bytes: number; rowIds: Set<string> };
 
 const utf8 = new TextEncoder();
 
@@ -212,11 +235,11 @@ function packBatches(
 ): { batches: Batch[]; oversized: TxGroup[] } {
   const batches: Batch[] = [];
   const oversized: TxGroup[] = [];
-  let current: Batch = { groups: [], count: 0, bytes: 1 };
+  let current: Batch = { groups: [], count: 0, bytes: 1, rowIds: new Set() };
 
   const close = () => {
     if (current.count > 0) batches.push(current);
-    current = { groups: [], count: 0, bytes: 1 };
+    current = { groups: [], count: 0, bytes: 1, rowIds: new Set() };
   };
 
   for (const group of groups) {
@@ -225,8 +248,8 @@ function packBatches(
       continue;
     }
 
-    const currentRows = new Set(current.groups.flatMap((item) => item.entries.map(rowIdentity)));
-    const overlapsRow = group.entries.some((entry) => currentRows.has(rowIdentity(entry)));
+    const groupRowIds = group.entries.map(rowIdentity);
+    const overlapsRow = groupRowIds.some((rowId) => current.rowIds.has(rowId));
     const overCount = current.count + group.entries.length > size;
     const overBytes = maxBytes !== null && current.bytes + group.bytes > maxBytes;
     if (current.count > 0 && (overCount || overBytes || overlapsRow)) close();
@@ -234,6 +257,7 @@ function packBatches(
     current.groups.push(group);
     current.count += group.entries.length;
     current.bytes += group.bytes;
+    for (const rowId of groupRowIds) current.rowIds.add(rowId);
 
     if (current.count >= size) close();
   }
@@ -358,9 +382,142 @@ async function deadLetterTooLarge(
       args.emit,
       args.log,
       args.rowversions,
+      args.storedRows,
     );
   }
   return entries.length;
+}
+
+/**
+ * Records one attempt on every event of a batch, in one write, just before the
+ * batch is sent. Batches that are never sent are not charged an attempt.
+ */
+async function markBatchAttempted(args: PushArgs, batch: Batch): Promise<TxGroup[]> {
+  const { outbox, now } = args;
+  const attemptCountById = new Map<string, number>();
+  const groups = batch.groups.map((group) => ({
+    bytes: group.bytes,
+    entries: group.entries.map((entry) => {
+      const attemptCount = (entry.attemptCount ?? 0) + 1;
+      attemptCountById.set(entry.eventId, attemptCount);
+      // An earlier batch of this push may have been rejected, which moves the
+      // base of the edits queued behind it.
+      const queued = outbox.get(entry.eventId) ?? entry;
+      return { ...entry, attemptCount, baseVersion: queued.baseVersion };
+    }),
+  }));
+
+  // Another tab may have folded a queued row away since this push was planned.
+  const queuedIds = [...attemptCountById.keys()].filter((eventId) => outbox.has(eventId));
+  if (queuedIds.length > 0) {
+    await outbox
+      .update(queuedIds, (drafts) => {
+        for (const draft of drafts) {
+          draft.syncStatus = "pending";
+          draft.attemptCount = attemptCountById.get(draft.eventId)!;
+          draft.lastAttemptAt = now;
+          draft.nextAttemptAt = null;
+          draft.lastError = null;
+          draft.lastErrorCode = null;
+          draft.retryable = null;
+        }
+      })
+      .when("settled");
+  }
+
+  return groups;
+}
+
+/**
+ * Marks every confirmed event synced in one write, then re-applies the ones
+ * that are still their row's head. Returns how many events were confirmed.
+ */
+async function applyConfirmations(
+  args: PushArgs,
+  attemptedById: ReadonlyMap<string, OutboxEntry>,
+  confirmations: ReadonlyArray<PushConfirmation>,
+): Promise<number> {
+  const { outbox, rowversions, replayContext, log } = args;
+  const globalSeqById = new Map<string, number>();
+  for (const { eventId, globalSeq } of confirmations) {
+    if (attemptedById.has(eventId) && outbox.has(eventId)) globalSeqById.set(eventId, globalSeq);
+  }
+  if (globalSeqById.size === 0) return 0;
+
+  await outbox
+    .update([...globalSeqById.keys()], (drafts) => {
+      for (const draft of drafts) {
+        draft.sync = true;
+        draft.syncStatus = "synced";
+        draft.globalSeq = globalSeqById.get(draft.eventId)!;
+        draft.nextAttemptAt = null;
+        draft.lastError = null;
+        draft.lastErrorCode = null;
+        draft.retryable = null;
+      }
+    })
+    .when("settled");
+
+  // Usually the local row already shows the event, because the write that
+  // authored it put it there. Then only the watermark needs the server's
+  // sequence number. Writing the same row again would make TanStack's browser
+  // coordinator reload the whole collection for nothing.
+  const isShownLocally = (entry: OutboxEntry): boolean => {
+    // Memory proves nothing for a collection that is loaded on demand.
+    if (args.storedRows.isOnDemand(entry.collectionId)) return false;
+    const target = replayContext.targets[entry.collectionId];
+    return target?.get !== undefined && rowShowsEvent(target.get(entry.key), entry);
+  };
+  const confirmed = [...globalSeqById.keys()].map((eventId) => attemptedById.get(eventId)!);
+  const readHead = await lookUpRowVersions(rowversions, confirmed, args.storedRows);
+  const confirmedHeads: RowVersionChange[] = [];
+  // A remote event may have been applied while this push was in flight.
+  // Re-apply the confirmed local event only when it is at least as new as the
+  // row watermark, so the authoring client converges on the server's final
+  // order instead of keeping the remote value.
+  const confirmedEntries: OutboxEntry[] = [];
+  for (const [eventId, globalSeq] of globalSeqById) {
+    const entry = attemptedById.get(eventId)!;
+    const { collectionId, key } = entry;
+    const head = readHead(rowVersionId(collectionId, key));
+    if (head?.version === eventId && isShownLocally(entry)) {
+      confirmedHeads.push({ collectionId, key, version: eventId, globalSeq });
+      continue;
+    }
+    if (head !== undefined && head.version !== eventId && head.globalSeq === null) {
+      // A newer local edit was built on this event. The row keeps showing that
+      // edit, but it now contains `globalSeq`, so the echo must not replay.
+      const appliedGlobalSeq = Math.max(globalSeq, appliedGlobalSeqOf(head) ?? 0);
+      confirmedHeads.push({ ...head, appliedGlobalSeq });
+      continue;
+    }
+    confirmedEntries.push({ ...entry, globalSeq });
+  }
+  await recordRowVersions(rowversions, confirmedHeads);
+  for (const { version: eventId, collectionId, key, globalSeq } of confirmedHeads) {
+    if (globalSeq === null) continue;
+    const { type } = attemptedById.get(eventId)!;
+    args.emit("onEventApplied", { eventId, collectionId, type, key });
+  }
+
+  let index = 0;
+  while (index < confirmedEntries.length) {
+    const chunk = takeDistinctRows(confirmedEntries, index);
+    const outcomes = await replayDistinctRows(replayContext, chunk);
+    index += outcomes.length;
+    const last = outcomes.at(-1);
+    if (last?.status === "failed") {
+      log.warn("confirmed event could not be re-applied locally", {
+        eventId: chunk[outcomes.length - 1]!.eventId,
+        message: last.error.message,
+      });
+    }
+  }
+
+  for (const [eventId, globalSeq] of globalSeqById) {
+    args.emit("onEventPushed", { eventId, globalSeq });
+  }
+  return globalSeqById.size;
 }
 
 /**
@@ -368,8 +525,6 @@ async function deadLetterTooLarge(
  * Each batch's result is persisted before the next is sent, so a failure
  * part-way through keeps the progress already made instead of restarting.
  */
-type MarkedBatch = { bytes: number; groups: TxGroup[] };
-
 export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
   const {
     outbox,
@@ -387,7 +542,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
   throwIfAborted(signal);
   const plan = await outboxGate.run(async () => {
     throwIfAborted(signal);
-    const due = (await dueOutboxEntries(outbox, now)).filter(
+    const due = dueOutboxEntries(outbox, now).filter(
       (entry) => !args.excludedCollectionIds.has(entry.collectionId),
     );
 
@@ -407,41 +562,7 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
       maxBytes,
     );
 
-    const marked: MarkedBatch[] = [];
-    for (const batch of batches) {
-      const attempted: OutboxEntry[] = [];
-
-      for (const group of batch.groups) {
-        for (const entry of group.entries) {
-          const attemptCount = (entry.attemptCount ?? 0) + 1;
-
-          await outbox
-            .update(entry.eventId, (draft) => {
-              draft.syncStatus = "pending";
-              draft.attemptCount = attemptCount;
-              draft.lastAttemptAt = now;
-              draft.nextAttemptAt = null;
-              draft.lastError = null;
-              draft.lastErrorCode = null;
-              draft.retryable = null;
-            })
-            .when("settled");
-
-          attempted.push({ ...entry, attemptCount });
-        }
-      }
-
-      const byId = new Map(attempted.map((entry) => [entry.eventId, entry]));
-      marked.push({
-        bytes: batch.bytes,
-        groups: batch.groups.map((group) => ({
-          bytes: group.bytes,
-          entries: group.entries.map((entry) => byId.get(entry.eventId)!),
-        })),
-      });
-    }
-
-    return { reservedIds, dueCount: due.length, oversized, marked };
+    return { reservedIds, dueCount: due.length, oversized, batches };
   });
 
   if (!plan) return { pushed: 0, deadLettered: 0 };
@@ -462,17 +583,12 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
       return count;
     });
 
-    for (const batch of plan.marked) {
-      const attempted = batch.groups.flatMap((group) => group.entries);
+    for (const batch of plan.batches) {
       throwIfAborted(signal);
-      const response = await postGroups(
-        push,
-        batch.groups,
-        log,
-        sendPrevious,
-        sendBaseVersion,
-        signal,
-      );
+      const groups = await outboxGate.run(() => markBatchAttempted(args, batch));
+      const attempted = groups.flatMap((group) => group.entries);
+      const attemptedById = new Map(attempted.map((entry) => [entry.eventId, entry]));
+      const response = await postGroups(push, groups, log, sendPrevious, sendBaseVersion, signal);
 
       const stopped = await outboxGate.run(async () => {
         log.info("push batch confirmed", {
@@ -483,55 +599,14 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
           tooLarge: response.tooLarge.length,
         });
 
-        for (const confirmation of response.confirmed) {
-          const entry = attempted.find((row) => row.eventId === confirmation.eventId);
-          if (!entry || !outbox.has(confirmation.eventId)) continue;
+        pushed += await applyConfirmations(args, attemptedById, response.confirmed);
 
-          await outbox
-            .update(confirmation.eventId, (draft) => {
-              draft.sync = true;
-              draft.syncStatus = "synced";
-              draft.globalSeq = confirmation.globalSeq;
-              draft.nextAttemptAt = null;
-              draft.lastError = null;
-              draft.lastErrorCode = null;
-              draft.retryable = null;
-            })
-            .when("settled");
-
-          // A remote event may have been applied while this push was in
-          // flight. Re-apply the confirmed local event only when it is at least
-          // as new as the row watermark, so the authoring client converges on
-          // the server's final order instead of keeping the remote value.
-          const head = args.rowversions.get(rowVersionId(entry.collectionId, entry.key));
-          const hasNewerLocalMutation =
-            head !== undefined && head.version !== entry.eventId && head.globalSeq === null;
-          if (!hasNewerLocalMutation) {
-            const confirmed = await replayEvent(args.replayContext, {
-              ...entry,
-              globalSeq: confirmation.globalSeq,
-            });
-            if (confirmed.status === "failed") {
-              log.warn("confirmed event could not be re-applied locally", {
-                eventId: entry.eventId,
-                message: confirmed.error.message,
-              });
-            }
-          }
-
-          pushed++;
-          args.emit("onEventPushed", {
-            eventId: confirmation.eventId,
-            globalSeq: confirmation.globalSeq,
-          });
-        }
-
+        const failures: FailedEvent[] = [];
         for (const failure of response.failed) {
-          const entry = attempted.find((row) => row.eventId === failure.eventId);
-          if (!entry) continue;
-
-          deadLettered += await handleFailure(args, entry, failure);
+          const entry = attemptedById.get(failure.eventId);
+          if (entry) failures.push({ entry, failure });
         }
+        deadLettered += await handleFailures(args, failures);
 
         deadLettered += await deadLetterTooLarge(
           args,
@@ -574,17 +649,69 @@ export async function pushOutbox(args: PushArgs): Promise<PushOutcome> {
   }
 }
 
-/** Returns 1 when the event was dead-lettered, 0 when it stays queued for retry. */
-async function handleFailure(
+type FailedEvent = { entry: OutboxEntry; failure: PushFailure };
+
+type ScheduledRetry = {
+  attemptCount: number;
+  message: string;
+  code: string | null;
+  delayMs: number;
+};
+
+/** Puts failed events back in the queue with their next attempt time, in one write. */
+async function scheduleRetries(
   args: PushArgs,
-  entry: OutboxEntry,
-  failure: PushFailure,
+  retryById: ReadonlyMap<string, ScheduledRetry>,
+): Promise<void> {
+  const queuedIds = [...retryById.keys()].filter((eventId) => args.outbox.has(eventId));
+  if (queuedIds.length === 0) return;
+
+  await args.outbox
+    .update(queuedIds, (drafts) => {
+      for (const draft of drafts) {
+        const scheduled = retryById.get(draft.eventId)!;
+        draft.sync = false;
+        draft.syncStatus = "failed";
+        draft.attemptCount = scheduled.attemptCount;
+        draft.retryable = true;
+        draft.lastError = scheduled.message;
+        draft.lastErrorCode = scheduled.code;
+        draft.nextAttemptAt = args.now + scheduled.delayMs;
+      }
+    })
+    .when("settled");
+}
+
+/**
+ * Dead-letters events that cannot succeed and schedules the rest for a retry.
+ * Returns how many were dead-lettered.
+ */
+async function handleFailures(
+  args: PushArgs,
+  failures: ReadonlyArray<FailedEvent>,
 ): Promise<number> {
   const { outbox, deadletter, rowversions, retry, now, emit, log } = args;
-  const code = failure.code ?? null;
+  const retryById = new Map<string, ScheduledRetry>();
+  let deadLettered = 0;
 
-  if (failure.retryable !== true) {
-    const reason: DeadLetterReason = code === CONFLICT_ERROR_CODE ? "conflict" : "rejected";
+  for (const { entry, failure } of failures) {
+    const code = failure.code ?? null;
+    if (failure.retryable === true && entry.attemptCount < retry.maxAttempts) {
+      const delayMs = backoffDelay(entry.attemptCount, retry);
+      const { attemptCount } = entry;
+      retryById.set(entry.eventId, { attemptCount, message: failure.message, code, delayMs });
+      log.warn("push retry scheduled", {
+        eventId: entry.eventId,
+        attemptCount,
+        retryInMs: delayMs,
+        message: failure.message,
+      });
+      continue;
+    }
+
+    let reason: DeadLetterReason = "rejected";
+    if (failure.retryable === true) reason = "maxAttemptsExceeded";
+    else if (code === CONFLICT_ERROR_CODE) reason = "conflict";
     await deadLetter(
       deadletter,
       outbox,
@@ -596,47 +723,13 @@ async function handleFailure(
       emit,
       log,
       rowversions,
+      args.storedRows,
     );
-    return 1;
+    deadLettered++;
   }
 
-  if (entry.attemptCount >= retry.maxAttempts) {
-    await deadLetter(
-      deadletter,
-      outbox,
-      entry,
-      "maxAttemptsExceeded",
-      failure.message,
-      code,
-      now,
-      emit,
-      log,
-      rowversions,
-    );
-    return 1;
-  }
-
-  const delay = backoffDelay(entry.attemptCount, retry);
-
-  await outbox
-    .update(entry.eventId, (draft) => {
-      draft.sync = false;
-      draft.syncStatus = "failed";
-      draft.retryable = true;
-      draft.lastError = failure.message;
-      draft.lastErrorCode = code;
-      draft.nextAttemptAt = now + delay;
-    })
-    .when("settled");
-
-  log.warn("push retry scheduled", {
-    eventId: entry.eventId,
-    attemptCount: entry.attemptCount,
-    retryInMs: delay,
-    message: failure.message,
-  });
-
-  return 0;
+  await scheduleRetries(args, retryById);
+  return deadLettered;
 }
 
 function isServerResponse(error: unknown): boolean {
@@ -655,40 +748,30 @@ async function backoffBatch(
   err: unknown,
 ): Promise<number> {
   const message = err instanceof Error ? err.message : String(err);
-  let deadLettered = 0;
 
+  if (isServerResponse(err)) {
+    return handleFailures(
+      args,
+      batch.map((entry) => ({
+        entry,
+        failure: { eventId: entry.eventId, message, retryable: true },
+      })),
+    );
+  }
+
+  // Fetch/network failures mean the server never saw the request. Undo the
+  // optimistic attempt increment and keep the event retryable indefinitely.
+  const retryById = new Map<string, ScheduledRetry>();
   for (const entry of batch) {
-    if (isServerResponse(err)) {
-      deadLettered += await handleFailure(args, entry, {
-        eventId: entry.eventId,
-        message,
-        retryable: true,
-      });
-      continue;
-    }
-
-    // Fetch/network failures mean the server never saw the request. Undo the
-    // optimistic attempt increment and keep the event retryable indefinitely.
+    const delayMs = backoffDelay(Math.max(1, entry.attemptCount), args.retry);
     const attemptCount = Math.max(0, entry.attemptCount - 1);
-    const delay = backoffDelay(Math.max(1, entry.attemptCount), args.retry);
-    await args.outbox
-      .update(entry.eventId, (draft) => {
-        draft.sync = false;
-        draft.syncStatus = "failed";
-        draft.attemptCount = attemptCount;
-        draft.retryable = true;
-        draft.lastError = message;
-        draft.lastErrorCode = null;
-        draft.nextAttemptAt = args.now + delay;
-      })
-      .when("settled");
-
+    retryById.set(entry.eventId, { attemptCount, message, code: null, delayMs });
     args.log.warn("push transport unavailable; retry budget preserved", {
       eventId: entry.eventId,
-      retryInMs: delay,
+      retryInMs: delayMs,
       message,
     });
   }
-
-  return deadLettered;
+  await scheduleRetries(args, retryById);
+  return 0;
 }

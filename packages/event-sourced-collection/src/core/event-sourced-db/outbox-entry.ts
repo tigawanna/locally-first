@@ -1,5 +1,3 @@
-import type { Collection } from "@tanstack/db";
-
 import { allocateLocalSeq } from "../../internal/compact-outbox";
 import type { OutboxEntry } from "../types";
 import type { SeqCounter } from "./refs";
@@ -17,7 +15,6 @@ export function buildUnsyncedOutboxEntry(input: {
   identity: OutboxIdentity;
   body: OutboxBody;
   ids: {
-    outbox: Collection<OutboxEntry, string>;
     seq: SeqCounter;
     eventId: string;
     txId: string;
@@ -39,7 +36,7 @@ export function buildUnsyncedOutboxEntry(input: {
     schemaVersion: identity.schemaVersion,
     baseVersion: body.baseVersion,
     timestamp: ids.timestamp,
-    localSeq: ids.localSeq ?? allocateLocalSeq(ids.outbox, ids.seq),
+    localSeq: ids.localSeq ?? allocateLocalSeq(ids.seq),
     globalSeq: null,
     sync: false,
     syncStatus: "prepared",

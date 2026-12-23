@@ -5,8 +5,14 @@ import {
 } from "../../internal/collection-queries";
 import { SYNCMETA_KEY } from "../../internal/constants";
 import { toOutboundEvent } from "../../internal/push";
-import { replayEvent, replayInbox, rowVersionId } from "../../internal/replay";
-import { ensureSyncMeta, readPullCursor, writePullCursor } from "../../internal/sync-meta";
+import { lookUpRowVersions, replayEvent, replayInbox, rowVersionId } from "../../internal/replay";
+import {
+  deleteAllRows,
+  deleteRowsById,
+  removeSyncedRows,
+  type RowLookup,
+} from "../../internal/stored-rows";
+import { ensurePullCursor, ensureSyncMeta } from "../../internal/sync-meta";
 import { generateEventId } from "../../utils/uuid";
 import { normalizePushResponse } from "../sync";
 import type {
@@ -16,6 +22,7 @@ import type {
   PruneResult,
   ResetLocalReplicaOptions,
   ResetLocalReplicaResult,
+  RowVersionEntry,
 } from "../types";
 import { requeueInboundDeadLetter, selectDeadLetters } from "./dead-letter";
 import { UnsyncedChangesError } from "./errors";
@@ -25,7 +32,7 @@ import { trimKeepLast } from "./trim";
 function isSupersededOutboundDeadLetter(
   entry: DeadLetterEntry,
   outbox: SyncRuntime["outbox"],
-  rowversions: SyncRuntime["rowversions"],
+  readHead: RowLookup<RowVersionEntry>,
   targets: readonly DeadLetterEntry[],
 ): boolean {
   if (entry.direction === "inbound") return false;
@@ -39,12 +46,12 @@ function isSupersededOutboundDeadLetter(
     candidate.key === entry.key &&
     (candidate.localSeq ?? -1) > localSeq;
 
-  if ([...outbox.state.values()].some(hasNewer)) return true;
+  if ([...outbox.values()].some(hasNewer)) return true;
   if (targets.some((candidate) => candidate.eventId !== entry.eventId && hasNewer(candidate))) {
     return true;
   }
 
-  const head = rowversions.get(rowVersionId(entry.collectionId, entry.key));
+  const head = readHead(rowVersionId(entry.collectionId, entry.key));
   return head !== undefined && head.version !== entry.eventId && head.globalSeq !== null;
 }
 
@@ -60,11 +67,12 @@ export function createMaintenance(
     deadletter,
     rowversions,
     syncmeta,
-    transport,
+    backendGuard,
     clientId,
     replayContext,
     replayTargets,
     syncedCollections,
+    storedRows,
     emit,
     log,
     sendPrevious,
@@ -77,6 +85,7 @@ export function createMaintenance(
   function retryDeadLetter(eventId?: string): Promise<number> {
     return runExclusive(async () => {
       const targets = selectDeadLetters(deadletter, eventId);
+      const readHead = await lookUpRowVersions(rowversions, targets, storedRows);
       const outbound: DeadLetterEntry[] = [];
       let cleared = 0;
       let inboundRequeued = 0;
@@ -92,7 +101,7 @@ export function createMaintenance(
 
         if (
           replayContext.localOnlyIds.has(entry.collectionId) ||
-          isSupersededOutboundDeadLetter(entry, outbox, rowversions, targets)
+          isSupersededOutboundDeadLetter(entry, outbox, readHead, targets)
         ) {
           await deadletter.delete(entry.eventId).when("settled");
           cleared++;
@@ -112,11 +121,13 @@ export function createMaintenance(
       }
 
       if (outbound.length > 0) {
-        if (!transport?.push) {
+        if (!backendGuard.push) {
           throw new Error(
             "Cannot retry outbound dead-letter events: no push transport is configured.",
           );
         }
+
+        await backendGuard.verifyBeforePush();
 
         const events: OutboundEvent[] = outbound.map((entry) =>
           toOutboundEvent(
@@ -148,7 +159,7 @@ export function createMaintenance(
           ),
         );
 
-        const response = normalizePushResponse(await transport.push(events));
+        const response = normalizePushResponse(await backendGuard.push(events));
         const confirmed = new Set(response.confirmed.map((item) => item.eventId));
         const failedById = new Map((response.failed ?? []).map((item) => [item.eventId, item]));
         const now = Date.now();
@@ -163,7 +174,11 @@ export function createMaintenance(
 
           const head = rowversions.get(rowVersionId(entry.collectionId, entry.key));
           const hasNewerLocalMutation =
-            head !== undefined && head.version !== entry.eventId && head.globalSeq === null;
+            head !== undefined &&
+            head.globalSeq === null &&
+            head.version !== entry.eventId &&
+            // Rejecting the event put the head back to the version before it.
+            head.version !== entry.baseVersion;
           if (!hasNewerLocalMutation) {
             const applied = await replayEvent(replayContext, {
               ...entry,
@@ -243,18 +258,15 @@ export function createMaintenance(
 
       // The cursor is derived partly from resolved inbox rows, so persist it
       // before those rows are removed.
-      await writePullCursor(syncmeta, readPullCursor(syncmeta, inbox));
+      await ensurePullCursor(syncmeta, inbox, storedRows);
 
       const outboxTargets = trimKeepLast(await syncedOutboxBefore(outbox, cutoff), keepLast);
       const inboxTargets = trimKeepLast(await syncedInboxBefore(inbox, cutoff), keepLast);
 
-      for (const entry of outboxTargets) {
-        await outbox.delete(entry.eventId).when("settled");
-      }
-
-      for (const entry of inboxTargets) {
-        await inbox.delete(entry.eventId).when("settled");
-      }
+      const eventIds = (entries: ReadonlyArray<{ eventId: string }>) =>
+        entries.map((entry) => entry.eventId);
+      await deleteRowsById(outbox, eventIds(outboxTargets), storedRows);
+      await deleteRowsById(inbox, eventIds(inboxTargets), storedRows);
 
       log.info("pruned synced events", {
         outbox: outboxTargets.length,
@@ -284,41 +296,20 @@ export function createMaintenance(
 
     return runExclusive(() =>
       withLock(async () => {
-        const pending = await unsyncedOutboxEntries(outbox);
+        const pending = unsyncedOutboxEntries(outbox);
         if (pending.length > 0 && options.discardPending !== true) {
           throw new UnsyncedChangesError(pending.length);
         }
 
         // acceptMutations is the replay path: it writes the collection and its
         // persistence without calling onDelete, so no outbox event is authored.
-        let removedRows = 0;
-        for (const { collectionId, collection } of syncedCollections) {
-          const target = replayTargets[collectionId];
-          const rows = [...collection.state.entries()];
-          if (rows.length === 0 || !target?.utils.acceptMutations) continue;
+        const removedRows = await removeSyncedRows(syncedCollections, replayTargets, storedRows);
 
-          await target.utils.acceptMutations({
-            mutations: rows.map(([key, row]) => ({
-              mutationId: generateEventId(),
-              type: "delete" as const,
-              key,
-              modified: row,
-              original: row,
-              changes: row,
-              collection: target,
-            })),
-          });
-          removedRows += rows.length;
-        }
-
-        for (const meta of [outbox, inbox, deadletter, journal] as const) {
-          for (const eventId of meta.state.keys()) {
-            await meta.delete(eventId).when("settled");
-          }
-        }
-        for (const id of rowversions.state.keys()) {
-          await rowversions.delete(id).when("settled");
-        }
+        await deleteAllRows(outbox, storedRows);
+        await deleteAllRows(inbox, storedRows);
+        await deleteAllRows(deadletter, storedRows);
+        await deleteAllRows(journal, storedRows);
+        await deleteAllRows(rowversions, storedRows);
 
         // Pulled events are skipped when their clientId is ours. A fresh id
         // makes this device's own history replay like anyone else's.

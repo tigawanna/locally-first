@@ -2,6 +2,7 @@ import type { Collection } from "@tanstack/db";
 
 import type { InboxEntry, SyncMetaEntry } from "../core/types";
 import { SYNCMETA_KEY } from "./constants";
+import type { StoredRows } from "./stored-rows";
 
 const EMPTY: SyncMetaEntry = {
   id: SYNCMETA_KEY,
@@ -77,29 +78,47 @@ export async function resolveClientId(
 }
 
 /**
- * The cursor lives in `syncmeta` so the inbox can be pruned freely. Older
- * databases predate that row, so fall back to the highest resolved inbox
- * sequence and let the first successful pull persist it.
+ * Highest server sequence this device has resolved. The cursor lives in
+ * `syncmeta` so the inbox can be pruned freely. {@link ensurePullCursor} raises
+ * it once per open, so reading it never scans the inbox.
  *
  * @example
  * ```ts
  * import { readPullCursor } from "./sync-meta"
  *
- * const since = readPullCursor(db.collections.syncmeta, db.collections.inbox)
+ * const since = readPullCursor(db.collections.syncmeta)
  * const page = await transport.pull(since)
  * ```
  */
-export function readPullCursor(
+export function readPullCursor(syncmeta: Collection<SyncMetaEntry, string>): number {
+  return readSyncMeta(syncmeta).pullCursor;
+}
+
+/**
+ * Raises the stored cursor to the highest resolved inbox sequence. Needed for
+ * databases older than the stored cursor, and after a crash between resolving a
+ * page and saving its cursor.
+ */
+export async function ensurePullCursor(
   syncmeta: Collection<SyncMetaEntry, string>,
   inbox: Collection<InboxEntry, string>,
-): number {
-  let cursor = readSyncMeta(syncmeta).pullCursor;
-
-  for (const entry of inbox.state.values()) {
+  storedRows: StoredRows,
+): Promise<void> {
+  const stored = readPullCursor(syncmeta);
+  let cursor = stored;
+  let inboxRows: Iterable<InboxEntry> = inbox.values();
+  if (storedRows.isOnDemand(inbox.id)) {
+    // Reading the whole inbox is what loading on demand avoids. A cursor that
+    // is a page behind only makes the next pull fetch that page again, so look
+    // through the inbox only when there is no cursor at all.
+    if (stored > 0) return;
+    const rows = await storedRows.readAllRows(inbox.id);
+    inboxRows = rows.values() as Iterable<InboxEntry>;
+  }
+  for (const entry of inboxRows) {
     if (entry.sync && entry.globalSeq > cursor) cursor = entry.globalSeq;
   }
-
-  return cursor;
+  if (cursor > stored) await writePullCursor(syncmeta, cursor);
 }
 
 export async function writePullCursor(
@@ -151,9 +170,11 @@ export async function writeSyncOutcome(
   syncmeta: Collection<SyncMetaEntry, string>,
   lastSyncAt: number | null,
   lastError: string | null,
+  nextLocalSeq: number,
 ): Promise<void> {
   await patch(syncmeta, (draft) => {
     if (lastSyncAt !== null) draft.lastSyncAt = lastSyncAt;
     draft.lastError = lastError;
+    draft.nextLocalSeq = nextLocalSeq;
   });
 }

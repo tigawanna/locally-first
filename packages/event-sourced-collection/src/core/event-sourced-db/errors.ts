@@ -68,3 +68,18 @@ export function assertReservedNamesAvailable(collections: Record<string, unknown
     }
   }
 }
+
+/**
+ * Thrown when inserting a key that is already stored in a collection with
+ * `loading: "onDemand"`. The row exists on this device even though no active
+ * query has loaded it.
+ */
+export class RowAlreadyExistsError extends Error {
+  constructor(
+    readonly collectionId: string,
+    readonly key: string | number,
+  ) {
+    super(`Row "${String(key)}" already exists in "${collectionId}" but is not loaded`);
+    this.name = "RowAlreadyExistsError";
+  }
+}

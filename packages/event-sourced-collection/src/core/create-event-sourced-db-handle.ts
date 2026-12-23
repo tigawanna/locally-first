@@ -138,6 +138,7 @@ export function sharedDbOptions(
     sync: config.sync,
     syncEnabled: config.syncEnabled,
     schemaVersion: config.schemaVersion,
+    eventHistory: config.eventHistory,
     debug: config.debug,
     clientId: config.clientId,
     unknownEventHandling: config.unknownEventHandling,

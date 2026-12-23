@@ -295,7 +295,7 @@ describe("client identity", () => {
 describe("backend reset recovery", () => {
   it("re-uploads retained history to a wiped backend in a single sync", async () => {
     const backend = createMockSyncBackend({ backendId: "one" });
-    const db = await createDb(backend, { clientId: "a" });
+    const db = await createDb(backend, { clientId: "a", backendMismatch: "resetCursor" });
 
     for (const id of ["t1", "t2", "t3"]) {
       await db.collections.todos.insert(makeTodo(id)).when("settled");
@@ -317,7 +317,7 @@ describe("backend reset recovery", () => {
 
   it("lets a peer see the restored history", async () => {
     const backend = createMockSyncBackend({ backendId: "one" });
-    const a = await createDb(backend, { clientId: "a" });
+    const a = await createDb(backend, { clientId: "a", backendMismatch: "resetCursor" });
 
     await a.collections.todos.insert(makeTodo("t1")).when("settled");
     await a.sync();

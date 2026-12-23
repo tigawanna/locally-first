@@ -149,10 +149,10 @@ try {
     outboxRow({ eventId: "local-synced", collectionId: "drafts", sync: true, localSeq: 11 }),
   ];
   for (const row of outboxRows) {
-    await outbox.insert(row).isPersisted.promise;
+    await outbox.insert(row).when("settled");
   }
 
-  const due = await dueOutboxEntries(outbox, NOW);
+  const due = dueOutboxEntries(outbox, NOW);
   sameIds(
     "due outbox",
     due,
@@ -166,7 +166,7 @@ try {
     [...outbox.state.values()].filter((entry) => entry.sync).sort(byLocalSeq),
   );
 
-  const unsynced = await unsyncedOutboxEntries(outbox);
+  const unsynced = unsyncedOutboxEntries(outbox);
   sameIds(
     "unsynced outbox",
     [...unsynced].sort(byLocalSeq),
@@ -186,7 +186,7 @@ try {
     ),
   );
 
-  const localOnly = await pendingLocalOnlyOutbox(outbox, ["drafts"]);
+  const localOnly = pendingLocalOnlyOutbox(outbox, ["drafts"]);
   sameIds(
     "local-only pending",
     [...localOnly].sort(byLocalSeq),
@@ -202,7 +202,7 @@ try {
     inboxRow({ eventId: "old-applied", globalSeq: 3, sync: true, timestamp: 30 }),
   ];
   for (const row of inboxRows) {
-    await inbox.insert(row).isPersisted.promise;
+    await inbox.insert(row).when("settled");
   }
 
   const pending = await pendingInboxEntries(inbox);

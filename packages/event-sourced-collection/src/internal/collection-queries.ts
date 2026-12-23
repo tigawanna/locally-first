@@ -1,15 +1,4 @@
-import {
-  and,
-  eq,
-  inArray,
-  isNull,
-  isUndefined,
-  lte,
-  not,
-  or,
-  queryOnce,
-  type Collection,
-} from "@tanstack/db";
+import { eq, queryOnce, type Collection } from "@tanstack/db";
 
 import type { InboxEntry, OutboxEntry } from "../core/types";
 
@@ -54,46 +43,64 @@ function takenRows<T>(rows: ReadonlyArray<unknown>, isRow: (value: unknown) => v
   });
 }
 
+/**
+ * Outbox rows that have not been pushed, in no set order. Read from memory:
+ * unfinished events are always loaded, and a query would copy each one.
+ */
+export function unsyncedOutboxEntries(outbox: Collection<OutboxEntry, string>): OutboxEntry[] {
+  return [...outbox.values()].filter((entry) => !entry.sync);
+}
+
+async function inboxEntriesBySync(
+  inbox: Collection<InboxEntry, string>,
+  sync: boolean,
+): Promise<InboxEntry[]> {
+  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
+    q.from({ event: inbox }).where(({ event }) => eq(event.sync, sync)),
+  );
+  return takenRows(rows, isInboxEntry);
+}
+
+/** UUIDv7 event ids break ties when two tabs handed out the same `localSeq`. */
+function byLocalSeq(a: OutboxEntry, b: OutboxEntry): number {
+  return a.localSeq - b.localSeq || (a.eventId < b.eventId ? -1 : 1);
+}
+
 /** Unsynced outbox rows whose backoff has elapsed, oldest `localSeq` first. */
-export async function dueOutboxEntries(
+export function dueOutboxEntries(
   outbox: Collection<OutboxEntry, string>,
   now: number,
-): Promise<OutboxEntry[]> {
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q
-      .from({ event: outbox })
-      .where(({ event }) =>
-        and(
-          eq(event.sync, false),
-          not(eq(event.syncStatus, "prepared")),
-          or(not(eq(event.syncStatus, "failed")), eq(event.retryable, true)),
-          or(
-            isNull(event.nextAttemptAt),
-            isUndefined(event.nextAttemptAt),
-            lte(event.nextAttemptAt, now),
-          ),
-        ),
-      )
-      .orderBy(({ event }) => event.localSeq, "asc")
-      .orderBy(({ event }) => event.eventId, "asc"),
-  );
-  return takenRows(rows, isOutboxEntry);
+): OutboxEntry[] {
+  return unsyncedOutboxEntries(outbox)
+    .filter((entry) => {
+      if (entry.syncStatus === "prepared") return false;
+      if (entry.syncStatus === "failed" && entry.retryable !== true) return false;
+      return (entry.nextAttemptAt ?? 0) <= now;
+    })
+    .sort(byLocalSeq);
+}
+
+/**
+ * Outbox rows whose domain write is not confirmed yet, oldest `localSeq` first.
+ */
+export function preparedOutboxEntries(outbox: Collection<OutboxEntry, string>): OutboxEntry[] {
+  return unsyncedOutboxEntries(outbox)
+    .filter((entry) => entry.syncStatus === "prepared")
+    .sort(byLocalSeq);
 }
 
 /** Unsynced inbox rows in `globalSeq` order, ready to replay. */
 export async function pendingInboxEntries(
   inbox: Collection<InboxEntry, string>,
 ): Promise<InboxEntry[]> {
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q
-      .from({ event: inbox })
-      .where(({ event }) => eq(event.sync, false))
-      .orderBy(({ event }) => event.globalSeq, "asc"),
-  );
-  return takenRows(rows, isInboxEntry);
+  const pending = await inboxEntriesBySync(inbox, false);
+  return pending.sort((a, b) => a.globalSeq - b.globalSeq);
 }
 
-/** Outbox rows the server has already accepted. */
+/**
+ * Outbox rows the server has already accepted, in no set order. A query,
+ * because finished events may not be in memory.
+ */
 export async function syncedOutboxEntries(
   outbox: Collection<OutboxEntry, string>,
 ): Promise<OutboxEntry[]> {
@@ -108,13 +115,8 @@ export async function syncedOutboxBefore(
   outbox: Collection<OutboxEntry, string>,
   cutoff: number,
 ): Promise<OutboxEntry[]> {
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q
-      .from({ event: outbox })
-      .where(({ event }) => and(eq(event.sync, true), lte(event.timestamp, cutoff)))
-      .orderBy(({ event }) => event.localSeq, "asc"),
-  );
-  return takenRows(rows, isOutboxEntry);
+  const synced = await syncedOutboxEntries(outbox);
+  return synced.filter((entry) => entry.timestamp <= cutoff).sort(byLocalSeq);
 }
 
 /** Synced inbox rows at or before `cutoff`, oldest `globalSeq` first. */
@@ -122,37 +124,19 @@ export async function syncedInboxBefore(
   inbox: Collection<InboxEntry, string>,
   cutoff: number,
 ): Promise<InboxEntry[]> {
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q
-      .from({ event: inbox })
-      .where(({ event }) => and(eq(event.sync, true), lte(event.timestamp, cutoff)))
-      .orderBy(({ event }) => event.globalSeq, "asc"),
-  );
-  return takenRows(rows, isInboxEntry);
-}
-
-/** Outbox rows that have not been pushed. */
-export async function unsyncedOutboxEntries(
-  outbox: Collection<OutboxEntry, string>,
-): Promise<OutboxEntry[]> {
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q.from({ event: outbox }).where(({ event }) => eq(event.sync, false)),
-  );
-  return takenRows(rows, isOutboxEntry);
+  const synced = await inboxEntriesBySync(inbox, true);
+  return synced
+    .filter((entry) => entry.timestamp <= cutoff)
+    .sort((a, b) => a.globalSeq - b.globalSeq);
 }
 
 /** Unsynced outbox rows for collections that no longer sync. */
-export async function pendingLocalOnlyOutbox(
+export function pendingLocalOnlyOutbox(
   outbox: Collection<OutboxEntry, string>,
   collectionIds: readonly string[],
-): Promise<OutboxEntry[]> {
+): OutboxEntry[] {
   if (collectionIds.length === 0) return [];
-  const rows: ReadonlyArray<unknown> = await queryOnce((q) =>
-    q
-      .from({ event: outbox })
-      .where(({ event }) =>
-        and(eq(event.sync, false), inArray(event.collectionId, [...collectionIds])),
-      ),
+  return unsyncedOutboxEntries(outbox).filter((entry) =>
+    collectionIds.includes(entry.collectionId),
   );
-  return takenRows(rows, isOutboxEntry);
 }

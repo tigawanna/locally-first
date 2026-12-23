@@ -12,6 +12,7 @@ import type {
 } from "../core/types";
 import type { EventSourcedLogger } from "../utils/logger";
 import type { EmitHook } from "./hooks";
+import type { StoredRows } from "./stored-rows";
 
 export type ReplayMutation = {
   mutationId: string;
@@ -40,6 +41,7 @@ export type MutationHookParams = {
       modified: Record<string, unknown>;
       original: Record<string, unknown>;
     }>;
+    when(state: "settled"): Promise<unknown>;
   };
 };
 
@@ -64,6 +66,7 @@ export type ReplayContext = {
   /** Collections whose inbound events are skipped (see `CollectionDef.localOnly`). */
   localOnlyIds: ReadonlySet<string>;
   rowversions: Collection<RowVersionEntry, string>;
+  storedRows: StoredRows;
   deadletter: Collection<DeadLetterEntry, string>;
   unknownEventHandling: UnknownEventHandling;
   eventSchemaVersion: number;

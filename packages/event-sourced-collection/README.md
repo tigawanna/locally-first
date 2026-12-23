@@ -5,6 +5,7 @@ Event-sourced local-first database on top of TanStack DB persistence. Every `ins
 Design decisions, sync pipeline, and open issues: [ARCHITECTURE.md](./ARCHITECTURE.md)  
 Config options deep-dive (when to use each knob): [docs/usage.md](./docs/usage.md)  
 Server contract, schema, and compaction: [docs/sync.md](./docs/sync.md)  
+Design for syncing over a local network, not built yet: [docs/lan-sync.md](./docs/lan-sync.md)  
 Release history: [CHANGELOG.md](./CHANGELOG.md)
 
 ## Install
@@ -350,6 +351,8 @@ Without that index, TanStack DB logs a warning and falls back to loading the ent
 | `eq(todo.status, "pending")`        | `(todo) => todo.status` |
 | `orderBy(({ todo }) => todo.title)` | `(todo) => todo.title`  |
 
+**Large collections** — by default every row is read into memory before `ensureDb()` resolves. Set `loading: "onDemand"` on a collection to read only the rows your queries ask for. An indexed `where` then decides how much is read. See [loading less at startup](./docs/usage.md#loading-less-at-startup-eventhistory-and-loading) for web and React Native examples and what changes for the app.
+
 **What you do not need**
 
 - Do not call `collection.createIndex()` yourself after `ensureDb()` when using this package — declare indexes in `collections` instead.
@@ -541,6 +544,17 @@ db.collections.todos.update("todo-id", (draft) => {
 
 db.collections.todos.delete("todo-id");
 ```
+
+**Many rows** — pass an array instead of calling `insert` in a loop. Each call is its own set of disk writes. For a large import, use about 100 rows per call and wait for each one:
+
+```typescript
+for (let start = 0; start < importedTodos.length; start += 100) {
+  const batch = importedTodos.slice(start, start + 100);
+  await db.collections.todos.insert(batch).when("settled");
+}
+```
+
+Larger calls are slower in the browser: above 128 rows, TanStack DB reads the whole collection again after the write.
 
 For `settings`, use a fixed id (e.g. `"app"`) as a singleton row. Prefer `ensureAppSettings()` at startup instead of inserting manually:
 
@@ -768,6 +782,8 @@ The listener fires immediately with the current status, then on every outbox, de
 
 `outbox`, `inbox`, and `deadletter` are ordinary queryable collections.
 
+Query them with `useLiveQuery` or `queryOnce`, as below. With `eventHistory: "onDemand"`, `state`, `get()` and `size` leave out finished events that are not in memory.
+
 - **outbox** — `sync: false` until the event has been pushed successfully. `sync: true` means the server accepted it (and assigned a `globalSeq`). New writes begin as `syncStatus: "prepared"`: the outbox row is durable, but it is not eligible for push until the domain mutation commits or startup recovery confirms the row state. Recoverable rows become `"pending"`; retryable failures become `"failed"`; confirmations become `"synced"`. Rows also carry `attemptCount`, `lastAttemptAt`, `nextAttemptAt` (when a retry is scheduled), `lastError`, `lastErrorCode`, and `retryable`, plus `clientId`, `txId` (shared by every event from one transaction), `schemaVersion`, `baseVersion`, and `previous` (row state before the mutation, `null` for inserts).
 - **inbox** — `sync: false` until the event has been resolved. `sync: true` means resolved: either applied to the relevant collection, or deliberately skipped. Skipped rows carry `skipped: true` and a human-readable `skipReason`.
 - **deadletter** — events that will never be retried automatically. Each row records a `direction` (`outbound` for events this device authored, `inbound` for events pulled from the server), a `reason` (`rejected`, `maxAttemptsExceeded`, `conflict`, `replayFailed`, or `manual`), the `message` and `code`, and the `attemptCount` it died at.
@@ -979,7 +995,7 @@ The pull pipeline (`src/internal/pull.ts`) runs after push:
 
 1. **Read the cursor** from `syncmeta`, rewound by `pullOverlap`
 2. **Fetch pages** until `hasMore === false` or `maxPullPages` is reached (default 1000; exhaustion throws exported `PullPageLimitError`)
-3. **Check backend identity** — detects wiped/swapped databases via `backendId`
+3. **Check backend identity** — detects wiped/swapped databases via `backendId`, on every page. With the default `backendMismatch: "fail"` it is also checked with one small pull before anything is pushed
 4. **For each event:**
    - Skip local-origin echoes only when the row watermark proves they are already applied
    - Skip events older than the row watermark or already resolved in inbox
@@ -989,7 +1005,7 @@ The pull pipeline (`src/internal/pull.ts`) runs after push:
 
 ### Replay (Applying Remote Events)
 
-The replay engine (`src/internal/replay.ts`) applies pulled events into user collections:
+The replay engine (`src/internal/replay.ts`) applies pulled events into user collections. A payload is the whole row, so replay replaces the stored row. An optional field that was removed on one device is removed on the others too:
 
 1. **Validates** the target collection exists and isn't reserved
 2. **Upcasts** events from older `schemaVersion` via the optional `upcastEvent` function
@@ -1059,22 +1075,27 @@ Non-retryable rejections are dead-lettered immediately — no retry budget is sp
 
 ### Row Watermarks and Conflict Detection
 
-`rowversions` is always maintained for synced collections. Each entry stores the
-row's current event ID and the highest server `globalSeq` known to be applied. Local
-writes record an event ID with no `globalSeq` yet; push confirmation and remote
-replay advance the watermark. Replay ignores events at or below that watermark,
-which makes replay order-independent and fixes same-row concurrent-edit
-convergence.
+`rowversions` is always maintained for synced collections. Each entry stores:
+
+- `version`: the event ID the row currently shows
+- `globalSeq`: that event's place in the server's order, or `null` while it is an unconfirmed local edit
+- `appliedGlobalSeq`: the highest server sequence the row already contains. A local edit keeps it
+
+Push confirmation and remote replay advance the watermark. Replay ignores events at
+or below `appliedGlobalSeq`, which makes replay order-independent and fixes same-row
+concurrent-edit convergence. Because a local edit keeps the value, the echo of an
+older edit never covers a newer one that is still waiting to be pushed.
 
 `conflictDetection` controls only what goes on the wire:
 
 - **Off (default):** `baseVersion` is still captured locally for recovery, but push sends `baseVersion: null`. The server accepts writes in arrival order (last write wins).
 - **On:** push sends the captured `baseVersion`. Servers **SHOULD** reject a write whose base is stale with `code: "CONFLICT"` and `retryable: false`.
 
-On a conflict rejection, the event moves to `deadletter`. If the rejected event is
+On a rejection of any kind, the event moves to `deadletter`. If the rejected event is
 still the row head, the client restores the previous watermark so later writes do
 not use a server-rejected event ID as their base. A newer local mutation prevents
-that rollback from clobbering its watermark.
+that rollback from clobbering its watermark. Edits that were already queued behind the
+rejected event move to the version before it, also when that push has more to send.
 
 This is detection, not field-level merge or automatic rebase. Conflict resolution
 UI — showing both versions, rebasing, retrying, or discarding — belongs to your
@@ -1202,24 +1223,25 @@ You can provide only `pushEvents`/`pushUrl` for upload-only sync or only `pullEv
 
 ### Reliability options
 
-| Option                 | Default                                      | What it does                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `clientId`             | generated once, then persisted in `syncmeta` | Stamped on every outgoing event and used to recognize local echoes. The default is already stable across reloads; do not add `localStorage` unless you intentionally need a different identity, such as cloned databases.                                                                                                                                              |
-| `unknownEventHandling` | `"skip"`                                     | What to do with a pulled event for a collection this build does not know. `"skip"` records it in the inbox with a `skipReason` and keeps draining later events. `"fail"` stops the pull so it is retried next sync.                                                                                                                                                    |
-| `pullOverlap`          | `0`                                          | Rewinds the pull cursor by N sequence numbers each sync. Narrows the window for events that committed out of sequence order on servers using `BIGSERIAL`; it does not replace correct server sequencing.                                                                                                                                                               |
-| `retry`                | 8 attempts, 1s base, 5min cap                | Backoff schedule for pushes the server marked `retryable`. Doubles each attempt up to `maxDelayMs`; after `maxAttempts` the event is dead-lettered. `maxAttempts` also bounds how many times a pulled event may fail to replay before it is dead-lettered.                                                                                                             |
-| `pushBatchSize`        | `20` (clamped to 1–100)                      | Soft max events per push request. Batches never split a `txId`; a single larger transaction is sent whole. Each batch is persisted before the next is sent.                                                                                                                                                                                                            |
-| `maxPushBytes`         | unset (`null`)                               | Optional JSON body cap. Batches close before exceeding it; an oversized single event/transaction is dead-lettered with `PAYLOAD_TOO_LARGE`. HTTP 413 responses halve the batch down to single events.                                                                                                                                                                  |
-| `syncPreset`           | `"default"`                                  | Starting push limits for `"default"`, `"serverless"`, or `"vercel"`; explicit `pushBatchSize` / `maxPushBytes` override the preset.                                                                                                                                                                                                                                    |
-| `backendMismatch`      | `"resetCursor"`                              | What to do when the server reports a different `backendId`. `"resetCursor"` authoritatively rebuilds the local replica: clear synced user rows, inbox, and row watermarks; issue a new client ID; requeue retained outbox history; then pull from zero (pruned events cannot be recovered). `"fail"` surfaces `BackendMismatchError`; `"ignore"` keeps the old cursor. |
-| `eventSchemaVersion`   | `1`                                          | Stamped on every authored event. Bump it when a payload shape changes.                                                                                                                                                                                                                                                                                                 |
-| `upcastEvent`          | none                                         | Migrates an event whose `schemaVersion` differs from the current one before it is replayed. Return `null` to skip the event. Without an upcaster, older events are applied as-is and _newer_ ones are refused.                                                                                                                                                         |
-| `compactOnWrite`       | `true`                                       | Folds an unsynced insert/update chain for a row into one full-row event before push. Forwarded by every platform helper. Set `false` to retain each edit and call `db.compact()` later.                                                                                                                                                                                |
-| `sendPrevious`         | `false`                                      | Includes the locally stored pre-image on outbound events. Forwarded by every platform helper. Sync, replay, and compaction do not require it.                                                                                                                                                                                                                          |
-| `recordLocalEchoes`    | `true`                                       | Records already-applied local-origin echoes as resolved inbox rows. Set `false` to advance the cursor without those rows; replay/watermark behavior is unchanged.                                                                                                                                                                                                      |
-| `conflictDetection`    | `false`                                      | Sends the always-captured row `baseVersion` so the server can reject stale writes with `CONFLICT`. It does not control watermark maintenance or same-row convergence.                                                                                                                                                                                                  |
-| `lock`                 | Web Locks in the browser helper              | Elects a single syncing context. Other contexts get `{ deferred: true }`. Pass `lock: null` to `createBrowserEventSourcedDB` to opt out.                                                                                                                                                                                                                               |
-| `hooks`                | none                                         | Lifecycle observation points — see [Lifecycle hooks](#lifecycle-hooks).                                                                                                                                                                                                                                                                                                |
+| Option                 | Default                                      | What it does                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clientId`             | generated once, then persisted in `syncmeta` | Stamped on every outgoing event and used to recognize local echoes. The default is already stable across reloads; do not add `localStorage` unless you intentionally need a different identity, such as cloned databases.                                                                                                                                                                                         |
+| `unknownEventHandling` | `"skip"`                                     | What to do with a pulled event for a collection this build does not know. `"skip"` records it in the inbox with a `skipReason` and keeps draining later events. `"fail"` stops the pull so it is retried next sync.                                                                                                                                                                                               |
+| `pullOverlap`          | `0`                                          | Rewinds the pull cursor by N sequence numbers each sync. Narrows the window for events that committed out of sequence order on servers using `BIGSERIAL`; it does not replace correct server sequencing.                                                                                                                                                                                                          |
+| `retry`                | 8 attempts, 1s base, 5min cap                | Backoff schedule for pushes the server marked `retryable`. Doubles each attempt up to `maxDelayMs`; after `maxAttempts` the event is dead-lettered. `maxAttempts` also bounds how many times a pulled event may fail to replay before it is dead-lettered.                                                                                                                                                        |
+| `pushBatchSize`        | `20` (clamped to 1–100)                      | Soft max events per push request. Batches never split a `txId`; a single larger transaction is sent whole. Each batch is persisted before the next is sent.                                                                                                                                                                                                                                                       |
+| `maxPushBytes`         | unset (`null`)                               | Optional JSON body cap. Batches close before exceeding it; an oversized single event/transaction is dead-lettered with `PAYLOAD_TOO_LARGE`. HTTP 413 responses halve the batch down to single events.                                                                                                                                                                                                             |
+| `syncPreset`           | `"default"`                                  | Starting push limits for `"default"`, `"serverless"`, or `"vercel"`; explicit `pushBatchSize` / `maxPushBytes` override the preset.                                                                                                                                                                                                                                                                               |
+| `backendMismatch`      | `"fail"`                                     | What to do when the server is not the one this device last synced with. `"fail"` stops with `BackendMismatchError` before anything is sent, applied or deleted; unsynced changes stay queued. `"resetCursor"` rebuilds the local copy from the new server and uploads retained outbox history, but rows only the old server had disappear from this device. `"ignore"` keeps the old cursor. See `docs/usage.md`. |
+| `eventSchemaVersion`   | `1`                                          | Stamped on every authored event. Bump it when a payload shape changes.                                                                                                                                                                                                                                                                                                                                            |
+| `upcastEvent`          | none                                         | Migrates an event whose `schemaVersion` differs from the current one before it is replayed. Return `null` to skip the event. Without an upcaster, older events are applied as-is and _newer_ ones are refused.                                                                                                                                                                                                    |
+| `compactOnWrite`       | `true`                                       | Folds an unsynced insert/update chain for a row into one full-row event before push. Forwarded by every platform helper. Set `false` to retain each edit and call `db.compact()` later.                                                                                                                                                                                                                           |
+| `eventHistory`         | `"all"`                                      | `"onDemand"` keeps finished events and row watermarks on disk instead of loading them at startup. Opening no longer slows down with history. See [loading less at startup](./docs/usage.md#loading-less-at-startup-eventhistory-and-loading).                                                                                                                                                                     |
+| `sendPrevious`         | `false`                                      | Includes the locally stored pre-image on outbound events. Forwarded by every platform helper. Sync, replay, and compaction do not require it.                                                                                                                                                                                                                                                                     |
+| `recordLocalEchoes`    | `true`                                       | Records already-applied local-origin echoes as resolved inbox rows. Set `false` to advance the cursor without those rows; replay/watermark behavior is unchanged.                                                                                                                                                                                                                                                 |
+| `conflictDetection`    | `false`                                      | Sends the always-captured row `baseVersion` so the server can reject stale writes with `CONFLICT`. It does not control watermark maintenance or same-row convergence.                                                                                                                                                                                                                                             |
+| `lock`                 | Web Locks in the browser helper              | Elects a single syncing context. Other contexts get `{ deferred: true }`. Pass `lock: null` to `createBrowserEventSourcedDB` to opt out.                                                                                                                                                                                                                                                                          |
+| `hooks`                | none                                         | Lifecycle observation points — see [Lifecycle hooks](#lifecycle-hooks).                                                                                                                                                                                                                                                                                                                                           |
 
 ```typescript
 const db = await createEventSourcedDB({
@@ -1229,7 +1251,7 @@ const db = await createEventSourcedDB({
   retry: { maxAttempts: 10, baseDelayMs: 2_000 },
   pushBatchSize: 20,
   maxPushBytes: 1_000_000,
-  backendMismatch: "resetCursor",
+  backendMismatch: "fail",
   /* ... */
 });
 ```

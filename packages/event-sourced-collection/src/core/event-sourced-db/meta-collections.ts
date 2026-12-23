@@ -1,7 +1,8 @@
 import { BasicIndex, type Collection } from "@tanstack/db";
 
 import type { EventSourcedLogger } from "../../utils/logger";
-import type { EventSourcedDBConfig } from "../types";
+import type { StoredRowsRegistry } from "../../internal/stored-rows";
+import type { CollectionLoading, EventSourcedDBConfig } from "../types";
 
 type CollectionDefConstraint = {
   getKey: (state: never) => string | number;
@@ -41,6 +42,7 @@ export function createMetaCollection<TEntry extends object>(
   id: string,
   getKey: (entry: TEntry) => string,
   schemaVersion: number,
+  loading: { mode: CollectionLoading; storedRows: StoredRowsRegistry },
 ): Collection<TEntry, string> {
   const options = config.persistedCollectionOptions<TEntry, string>({
     id,
@@ -48,7 +50,9 @@ export function createMetaCollection<TEntry extends object>(
     persistence: config.persistence,
     schemaVersion,
     gcTime: Number.POSITIVE_INFINITY,
+    syncMode: loading.mode === "onDemand" ? "on-demand" : "eager",
   });
+  if (loading.mode === "onDemand") loading.storedRows.register(id, options);
 
   return config.createCollection(options);
 }

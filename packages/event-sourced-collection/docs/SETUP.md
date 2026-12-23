@@ -116,7 +116,7 @@ export const { ensureDb, db } = createBrowserEventSourcedDB({
   conflictDetection: true, // enable only when the server checks baseVersion
   retry: { maxAttempts: 8, baseDelayMs: 1_000, maxDelayMs: 5 * 60_000 },
   pushBatchSize: 20,
-  backendMismatch: "resetCursor", // authoritative local replica rebuild
+  backendMismatch: "fail", // the default: never sync with a different server by accident
   hooks: syncHooks,
 
   modules: async () => {

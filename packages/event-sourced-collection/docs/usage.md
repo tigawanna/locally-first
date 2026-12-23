@@ -383,25 +383,47 @@ syncBatch: { minEvents: 20, delayMinutes: 10 },
 
 ## `backendMismatch`
 
-**Default:** `"resetCursor"`
+**Default:** `"fail"`
 
-The server should return a stable `backendId` on pull. If it changes, the old pull
-cursor and materialized replica no longer describe the replacement store.
+The server should return a stable `backendId` on every pull. It names the event log, so
+a device can tell when it reaches a different one: a wiped database, a new host on the
+local network, or a cloud server instead of the local one.
 
-| Policy          | Behavior                                                                                       | When                                                             |
-| --------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `"resetCursor"` | Authoritative local replica rebuild, then pull from zero and re-upload retained outbox history | **Default.** Safest recovery for a wiped/recreated backend.      |
-| `"fail"`        | Surface `BackendMismatchError`; leave local state alone                                        | An operator must intervene before accepting the new backend.     |
-| `"ignore"`      | Keep the old cursor and replica                                                                | Almost never; the client will usually stop receiving new events. |
+| Policy          | Behavior                                                                                                                                                  | When                                                               |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `"fail"`        | Stops with `BackendMismatchError`. Nothing is pushed, applied or deleted, and unsynced changes stay queued. Syncing resumes when the known server is back | **Default.** Safe whenever a device can reach more than one server |
+| `"resetCursor"` | Rebuilds the local copy: clears synced rows, uploads retained outbox history, and pulls from zero                                                         | You replaced the server on purpose, or in development              |
+| `"ignore"`      | Keeps the old cursor and rows                                                                                                                             | Almost never; the client will usually stop receiving new events    |
 
-The reset clears synced user rows, inbox rows, and row watermarks without authoring
-delete events. It issues a new client ID so this device's own history can replay,
-requeues retained outbox events, clears their old `baseVersion`, resets the cursor,
-and records the new backend identity as the commit marker. `localOnly` collections
-are preserved. Events already removed by `pruneSyncedEvents` cannot be recovered.
+**What `"fail"` guarantees.** Before a push, the client asks the server which one it is,
+which costs one small extra pull and only happens when there is something to push. Every
+pulled page is checked too, and so is `retryDeadLetter()`.
+
+**What it cannot detect:**
+
+- A server that never sends `backendId`. There is nothing to compare.
+- Two servers that use the same `backendId` for different logs. Only copy the id
+  together with the whole log, and never let both copies accept pushes.
+- A server swapped in the instant between the check and the push, unless it also returns
+  `backendId` in its push response.
+
+**Moving to a new server on purpose.** From safest to most destructive:
+
+1. Copy the event log to the new server with the same `backendId` and `globalSeq`
+   values, then retire the old one. Devices notice nothing.
+2. Open the database with `backendMismatch: "resetCursor"` once the user has agreed. This
+   device's retained history is uploaded, including queued changes. Rows that only the
+   old server had disappear from this device, and events removed by `pruneSyncedEvents`
+   cannot be uploaded again.
+3. Call `db.resetLocalReplica()` to drop the local copy and start from the new server. It
+   refuses while changes are waiting unless you pass `discardPending`.
+
+The rebuild authors no delete events. It issues a new client ID so this device's own
+history can replay, clears old `baseVersion` values, and records the new identity last,
+so a crash part-way repeats it safely. `localOnly` collections are kept.
 
 ```ts
-backendMismatch: "resetCursor",
+backendMismatch: "fail",
 ```
 
 Listen with `hooks.onBackendMismatch` for a toast or analytics event.
@@ -511,6 +533,135 @@ for the runtime registry.
 
 ---
 
+## Loading less at startup: `eventHistory` and `loading`
+
+**Default:** `"all"` for both. Every row is read into memory before `ensureDb()`
+resolves.
+
+Two independent switches. Neither changes what is stored, so you can turn them on
+or off between releases without a migration.
+
+| Option                                 | What stays on disk                                          | What the app has to change                                                                     |
+| -------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `eventHistory: "onDemand"` (whole DB)  | Finished `outbox` and `inbox` events and all row watermarks | Nothing, unless it reads `outbox`, `inbox` or `rowversions` through `state`, `get()` or `size` |
+| `loading: "onDemand"` (one collection) | Every row of that collection, until a query asks for it     | Screens ask for the rows they need with `where`; existence checks use `queryOnce`              |
+
+**React Native and Node:** start with `eventHistory: "onDemand"`. It is the bigger
+gain, needs no app changes, and writes stay as fast as before.
+
+**Browser:** it is a trade. Opening and pushing get much faster, but after every
+commit TanStack DB reads an on-demand collection's active queries again, so an edit
+takes longer to reach the disk (the screen still updates at once). Turn it on when
+opening speed matters more, and leave it off for an app that writes constantly.
+Measurements: `apps/bench-web/RESULTS.md` in the repository.
+
+### Let the query decide how much to load
+
+There is no "load the newest 20" setting, because the query already says it. With
+`loading: "onDemand"`, TanStack DB turns `where` and `orderBy` into SQL. **It does
+not pass `limit` to SQLite**: `orderBy(...).limit(20)` alone reads and parses every
+row, then keeps 20. In the browser it does so again after each edit to the
+collection. Add a `where` on an indexed field to read only what you show.
+
+```ts
+const collections = defineCollections({
+  movies: {
+    getKey: (movie: Movie) => movie.id,
+    loading: "onDemand",
+    indexes: [{ select: (movie: Movie) => movie.addedAt, name: "by-added-at" }],
+  },
+  // Small, and read with get() while the app starts: keep the default.
+  settings: { getKey: (settings: AppSettings) => settings.id },
+});
+```
+
+**Web app:** the newest month first, and a button that reaches further back.
+
+```tsx
+import { gte, useLiveQuery } from "@tanstack/react-db";
+
+const month = 30 * 24 * 60 * 60 * 1000;
+
+function MovieList() {
+  const [addedSince, setAddedSince] = useState(() => Date.now() - month);
+  const { data: movies } = useLiveQuery(
+    (q) =>
+      q
+        .from({ movie: db.collections.movies })
+        .where(({ movie }) => gte(movie.addedAt, addedSince))
+        .orderBy(({ movie }) => movie.addedAt, "desc"),
+    [addedSince],
+  );
+
+  return (
+    <>
+      {movies.map((movie) => (
+        <MovieRow key={movie.id} movie={movie} />
+      ))}
+      <button onClick={() => setAddedSince((since) => since - month)}>Show older</button>
+    </>
+  );
+}
+```
+
+**React Native app:** the same query, reaching back when the list nears its end.
+
+```tsx
+const { ensureDb, db } = createReactNativeEventSourcedDB({
+  collections,
+  eventHistory: "onDemand",
+  sync,
+  modules,
+});
+
+function MoviesScreen() {
+  const [addedSince, setAddedSince] = useState(() => Date.now() - month);
+  const { data: movies } = useLiveQuery(
+    (q) =>
+      q
+        .from({ movie: db.collections.movies })
+        .where(({ movie }) => gte(movie.addedAt, addedSince))
+        .orderBy(({ movie }) => movie.addedAt, "desc"),
+    [addedSince],
+  );
+
+  return (
+    <FlatList
+      data={movies}
+      keyExtractor={(movie) => movie.id}
+      renderItem={({ item }) => <MovieRow movie={item} />}
+      onEndReached={() => setAddedSince((since) => since - month)}
+    />
+  );
+}
+```
+
+Any indexed `where` works the same way: `eq(movie.status, "watching")` loads one
+shelf, `eq(movie.id, id)` loads one detail screen.
+
+### What to watch for with `loading: "onDemand"`
+
+- `get()`, `has()`, `size` and `state` see only rows that a query has loaded. A row
+  missing from memory may be on disk. Check with `queryOnce`:
+
+  ```ts
+  const [stored] = await queryOnce((q) =>
+    q.from({ settings: db.collections.settings }).where(({ settings }) => eq(settings.id, "app")),
+  );
+  if (!stored) await db.collections.settings.insert(defaults).when("settled");
+  ```
+
+- Code that seeds defaults with `if (!collection.get(id)) collection.insert(...)`
+  finds nothing on every start. The insert cannot overwrite the stored row: it rolls
+  back and `when("settled")` rejects with `RowAlreadyExistsError`. Fix the check, or
+  keep `"all"` for that collection.
+- `update()` and `delete()` need the row in memory, as on any screen that shows it.
+- Rows stay in memory after their query ends. Memory grows with what the user
+  opens, up to what `"all"` would have used.
+- Totals such as "1,204 movies" need every matching row, so they read them all.
+
+---
+
 ## Browser-only: `lock` / `databaseName`
 
 `createBrowserEventSourcedDB` defaults to a **Web Locks** sync lock so only one tab
@@ -574,7 +725,7 @@ const { ensureDb, db } = createBrowserEventSourcedDB({
   retry: { maxAttempts: 8, baseDelayMs: 1_000, maxDelayMs: 5 * 60_000 },
   pushBatchSize: 20,
   maxPushBytes: 1_000_000,
-  backendMismatch: "resetCursor",
+  backendMismatch: "fail",
   hooks: {
     onSyncError: ({ phase, error }) => console.error(phase, error),
     onDeadLetter: (event) => console.warn("dead letter", event.eventId, event.reason),

@@ -5,6 +5,7 @@ import {
 } from "@tanstack/node-db-sqlite-persistence";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { createBrowserPlatform, type BrowserPlatformDeps } from "../../platforms/browser";
 import { createBrowserEventSourcedDB } from "../../platforms/browser-event-sourced-db";
 import type { BrowserEventSourcedModules } from "../../platforms/browser-event-sourced-db";
 import { makeTodo, openTempSqlite, type TodoDefs } from "../helpers/node-db";
@@ -95,6 +96,71 @@ describe("createBrowserEventSourcedDB", () => {
       await db.collections.todos.insert(makeTodo("t1", "A")).when("settled");
       expect(db.collections.todos.get("t1")).toMatchObject({ id: "t1", title: "A" });
     });
+  });
+
+  it("waits for a file that the previous page still holds", async () => {
+    await withWindow(async () => {
+      const { modules } = createModules();
+      let attempts = 0;
+      const { ensureDb } = createBrowserEventSourcedDB<TodoDefs>({
+        databaseName: "test.sqlite",
+        collections,
+        modules: () => {
+          const bindings = modules();
+          return {
+            ...bindings,
+            openBrowserWASQLiteOPFSDatabase: async (options: never) => {
+              attempts++;
+              if (attempts < 3) throw new Error("sqlite3_open_v2");
+              return bindings.openBrowserWASQLiteOPFSDatabase(options);
+            },
+          };
+        },
+        lock: null,
+      });
+      await ensureDb();
+      expect(attempts).toBe(3);
+    });
+  });
+
+  it("reports at once when the browser cannot store files at all", async () => {
+    await withWindow(async () => {
+      const { modules } = createModules();
+      let attempts = 0;
+      const { ensureDb } = createBrowserEventSourcedDB<TodoDefs>({
+        databaseName: "test.sqlite",
+        collections,
+        modules: () => ({
+          ...modules(),
+          openBrowserWASQLiteOPFSDatabase: async () => {
+            attempts++;
+            throw new Error("Browser OPFS prerequisites are not available in this runtime");
+          },
+        }),
+        lock: null,
+      });
+      await expect(ensureDb()).rejects.toThrow("prerequisites");
+      expect(attempts).toBe(1);
+    });
+  });
+
+  it("gives up on a file that never becomes free", async () => {
+    vi.useFakeTimers();
+    try {
+      const open = createBrowserPlatform(
+        {
+          openBrowserWASQLiteOPFSDatabase: async () => {
+            throw new Error("sqlite3_open_v2");
+          },
+        } as unknown as BrowserPlatformDeps,
+        { databaseName: "test.sqlite" },
+      );
+      const outcome = expect(open).rejects.toThrow("sqlite3_open_v2");
+      await vi.advanceTimersByTimeAsync(6_000);
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("deduplicates concurrent ensureDb calls", async () => {

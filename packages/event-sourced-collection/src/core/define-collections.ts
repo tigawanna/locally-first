@@ -1,7 +1,10 @@
+import type { CollectionLoading } from "./types";
+
 type CollectionDefConstraint = {
   getKey: (state: never) => string | number;
   schemaVersion?: number;
   localOnly?: boolean;
+  loading?: CollectionLoading;
   indexes?: ReadonlyArray<{
     select: (row: never) => unknown;
     name?: string;

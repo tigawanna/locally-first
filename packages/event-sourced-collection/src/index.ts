@@ -1,6 +1,7 @@
 export {
   createEventSourcedDB,
   SyncBatchLimitError,
+  RowAlreadyExistsError,
   UnsyncedChangesError,
 } from "./core/create-event-sourced-db";
 export { createEventSourcedDBHandle } from "./core/create-event-sourced-db-handle";
@@ -25,7 +26,8 @@ export type {
   ModulesInput,
 } from "./core/create-event-sourced-db-handle";
 export type { LazySingleton, LazySingletonOptions } from "./core/lazy-singleton";
-export { BackendMismatchError, PullPageLimitError } from "./internal/pull";
+export { BackendMismatchError } from "./internal/backend-identity";
+export { PullPageLimitError } from "./internal/pull";
 export type {
   MockRejectFn,
   MockRejection,
@@ -39,6 +41,7 @@ export type {
   AutoSyncOptions,
   BackendMismatchPolicy,
   CollectionDef,
+  CollectionLoading,
   CollectionIndexConstructor,
   CollectionIndexDef,
   CollectionMap,

@@ -16,21 +16,27 @@ import {
   SYNC_LOCK_PREFIX,
   SYNCMETA_KEY,
 } from "../internal/constants";
+import { createBackendGuard } from "../internal/backend-identity";
 import { pendingLocalOnlyOutbox } from "../internal/collection-queries";
 import {
   anchorFoldedEvent,
   compactOutbox,
+  countEventsByTxId,
   foldedOutboxBody,
   nextLocalSeq,
 } from "../internal/compact-outbox";
 import { createOutboxWriteGate } from "../internal/outbox-gate";
 import { recoverOutbox, type OutboxJournalEntry } from "../internal/outbox-recovery";
 import { createHookEmitter } from "../internal/hooks";
-import { replayInbox } from "../internal/replay";
+import { replayInbox, restoreRowVersionIfHead } from "../internal/replay";
 import { createSerialQueue } from "../internal/serial-queue";
+import { createStoredRows } from "../internal/stored-rows";
+import { createEventQueues } from "../internal/event-queues";
 import {
+  ensurePullCursor,
   ensureSyncMeta,
   readPullCursor,
+  readSyncMeta,
   resolveClientId,
   writeSyncEnabled,
 } from "../internal/sync-meta";
@@ -48,6 +54,7 @@ import { resolvePushLimits } from "./sync-presets";
 import type {
   AutoSyncController,
   AutoSyncOptions,
+  CollectionLoading,
   CollectionMap,
   DeadLetterEntry,
   EventSourcedDB,
@@ -62,19 +69,28 @@ import type {
 } from "./types";
 import { createMaintenance } from "./event-sourced-db/maintenance";
 import { applyCollectionIndexes, createMetaCollection } from "./event-sourced-db/meta-collections";
-import { createMutationHook, noOutboxHook } from "./event-sourced-db/mutation-hook";
+import {
+  createLocalOnlyOnDemandHook,
+  createMutationHook,
+  noOutboxHook,
+} from "./event-sourced-db/mutation-hook";
 import { buildUnsyncedOutboxEntry } from "./event-sourced-db/outbox-entry";
 import type { SyncRuntime } from "./event-sourced-db/runtime";
 import { createSyncCycle } from "./event-sourced-db/sync-cycle";
 import { assertReservedNamesAvailable } from "./event-sourced-db/errors";
 import type { ClientIdRef, SeqCounter } from "./event-sourced-db/refs";
 
-export { SyncBatchLimitError, UnsyncedChangesError } from "./event-sourced-db/errors";
+export {
+  RowAlreadyExistsError,
+  SyncBatchLimitError,
+  UnsyncedChangesError,
+} from "./event-sourced-db/errors";
 
 type CollectionDefConstraint = {
   getKey: (state: never) => string | number;
   schemaVersion?: number;
   localOnly?: boolean;
+  loading?: CollectionLoading;
   indexes?: ReadonlyArray<{
     select: (row: never) => unknown;
     name?: string;
@@ -140,7 +156,7 @@ export async function createEventSourcedDB<
   const eventSchemaVersion = config.eventSchemaVersion ?? DEFAULT_EVENT_SCHEMA_VERSION;
   let pushLimits: SyncPushLimits = resolvePushLimits(config);
   const { pushBatchSize, maxPushBytes } = pushLimits;
-  const backendMismatch = config.backendMismatch ?? "resetCursor";
+  const backendMismatch = config.backendMismatch ?? "fail";
   const conflictDetection = config.conflictDetection ?? false;
   const compactOnWrite = config.compactOnWrite ?? true;
   const sendPrevious = config.sendPrevious ?? false;
@@ -170,36 +186,44 @@ export async function createEventSourcedDB<
   const defaultSchemaVersion = config.schemaVersion ?? 1;
   const seq: SeqCounter = { value: 0 };
 
+  const storedRows = createStoredRows();
+  const loadAll = { mode: "all", storedRows } as const;
+  const history = { mode: config.eventHistory ?? "all", storedRows };
   const meta: MetaCollections = {
     outbox: createMetaCollection<OutboxEntry>(
       config,
       OUTBOX_ID,
       (entry) => entry.eventId,
       INTERNAL_SCHEMA_VERSION,
+      history,
     ),
     inbox: createMetaCollection<InboxEntry>(
       config,
       INBOX_ID,
       (entry) => entry.eventId,
       INTERNAL_SCHEMA_VERSION,
+      history,
     ),
     deadletter: createMetaCollection<DeadLetterEntry>(
       config,
       DEADLETTER_ID,
       (entry) => entry.eventId,
       INTERNAL_SCHEMA_VERSION,
+      loadAll,
     ),
     syncmeta: createMetaCollection<SyncMetaEntry>(
       config,
       SYNCMETA_ID,
       (entry) => entry.id,
       INTERNAL_SCHEMA_VERSION,
+      loadAll,
     ),
     rowversions: createMetaCollection<RowVersionEntry>(
       config,
       ROWVERSIONS_ID,
       (entry) => entry.id,
       INTERNAL_SCHEMA_VERSION,
+      history,
     ),
   };
   const journal = createMetaCollection<OutboxJournalEntry>(
@@ -207,21 +231,17 @@ export async function createEventSourcedDB<
     OUTBOXJOURNAL_ID,
     (entry) => entry.id,
     INTERNAL_SCHEMA_VERSION,
+    loadAll,
   );
 
   const { outbox, inbox, deadletter, syncmeta, rowversions } = meta;
-  outbox.createIndex((row) => row.collectionId, { name: "by-collection", indexType: BasicIndex });
+  // Only the indexes that narrow a read down to a few rows. Each one is also a
+  // SQLite index, so it costs on every write, on every open, and (in the
+  // browser) on every reload of the collection. Ordering by `localSeq` and
+  // filtering by time happen after `by-sync` has already dropped the history.
   outbox.createIndex((row) => row.key, { name: "by-key", indexType: BasicIndex });
   outbox.createIndex((row) => row.sync, { name: "by-sync", indexType: BasicIndex });
-  outbox.createIndex((row) => row.localSeq, { name: "by-local-seq", indexType: BasicIndex });
-  outbox.createIndex((row) => row.nextAttemptAt, {
-    name: "by-next-attempt",
-    indexType: BasicIndex,
-  });
-  outbox.createIndex((row) => row.timestamp, { name: "by-timestamp", indexType: BasicIndex });
   inbox.createIndex((row) => row.sync, { name: "by-sync", indexType: BasicIndex });
-  inbox.createIndex((row) => row.globalSeq, { name: "by-global-seq", indexType: BasicIndex });
-  inbox.createIndex((row) => row.timestamp, { name: "by-timestamp", indexType: BasicIndex });
   const userCollections = {} as CollectionMap<TDefs>;
   const syncedCollections: Array<{
     collectionId: string;
@@ -234,9 +254,13 @@ export async function createEventSourcedDB<
 
   for (const collectionId of Object.keys(config.collections)) {
     const def = config.collections[collectionId]!;
+    const loadsOnDemand = def.loading === "onDemand";
     const getKey = def.getKey as (item: Record<string, unknown>) => string | number;
-    const hook = (type: MutationType) =>
-      def.localOnly ? noOutboxHook : createMutationHook({ ...mutationContext, type });
+    const hook = (type: MutationType) => {
+      if (!def.localOnly) return createMutationHook({ ...mutationContext, type });
+      if (loadsOnDemand) return createLocalOnlyOnDemandHook({ ...mutationContext, type });
+      return noOutboxHook;
+    };
 
     const mutationContext = {
       outbox,
@@ -249,20 +273,34 @@ export async function createEventSourcedDB<
       conflictDetection,
       compactOnWrite,
       outboxGate,
+      storedRows,
       emit,
       log,
     };
 
-    const options = config.persistedCollectionOptions<Record<string, unknown>, string | number>({
+    const persistedOptions = config.persistedCollectionOptions<
+      Record<string, unknown>,
+      string | number
+    >({
       id: collectionId,
       getKey,
       persistence: config.persistence,
       schemaVersion: def.schemaVersion ?? defaultSchemaVersion,
       gcTime: Number.POSITIVE_INFINITY,
+      syncMode: loadsOnDemand ? "on-demand" : "eager",
       onInsert: hook("insert"),
       onUpdate: hook("update"),
       onDelete: hook("delete"),
     });
+
+    // Replay and saved edits always write full rows, so a synced row replaces
+    // the old one. The default merges, and a removed field would come back.
+    const options = {
+      ...persistedOptions,
+      sync: { ...persistedOptions.sync, rowUpdateMode: "full" as const },
+    };
+
+    if (loadsOnDemand) storedRows.register(collectionId, options);
 
     const collection = config.createCollection(options);
     applyCollectionIndexes(collection, collectionId, def.indexes, log);
@@ -321,6 +359,9 @@ export async function createEventSourcedDB<
       if (current) {
         countedOutboxRows.set(eventId, { sync: current.sync, syncStatus: current.syncStatus });
         countOutboxEntry(current, 1);
+        // Rows from another tab carry their own `localSeq`. Staying above them
+        // keeps later local events ordered after them.
+        if (current.localSeq >= seq.value) seq.value = current.localSeq + 1;
       } else {
         countedOutboxRows.delete(eventId);
       }
@@ -346,12 +387,16 @@ export async function createEventSourcedDB<
     syncmeta.subscribeChanges(notifyStatus),
   ];
 
-  for (const collection of Object.values(meta)) {
-    await collection.preload();
+  const eventQueues = createEventQueues(outbox, inbox, storedRows);
+  const metaCollections: ReadonlyArray<Pick<Collection, "id" | "preload">> = Object.values(meta);
+  for (const collection of metaCollections) {
+    if (!storedRows.isOnDemand(collection.id)) await collection.preload();
   }
+  await eventQueues.load();
   await journal.preload();
 
   await ensureSyncMeta(syncmeta);
+  await ensurePullCursor(syncmeta, inbox, storedRows);
 
   const storedSyncEnabled = syncmeta.get(SYNCMETA_KEY)?.syncEnabled ?? null;
   syncEnabled = config.syncEnabled ?? storedSyncEnabled ?? true;
@@ -361,37 +406,40 @@ export async function createEventSourcedDB<
 
   clientId.value = await resolveClientId(syncmeta, config.clientId, generateEventId);
 
-  seq.value = nextLocalSeq(outbox);
+  // Finished events may have a higher `localSeq` than any loaded one. The last
+  // sync stored a number above all of them. The clock covers databases that
+  // never stored one, whose counter started at 0.
+  if (storedRows.isOnDemand(outbox.id)) {
+    seq.value = Math.max(Date.now(), readSyncMeta(syncmeta).nextLocalSeq ?? 0);
+  }
+  seq.value = Math.max(seq.value, nextLocalSeq(outbox));
 
   // User collections must be hydrated before we hand the DB to the app.
   // Otherwise seeders like `ensureAppSettings` see an empty `get()` and
   // re-insert rows that already exist on disk / on the server.
-  for (const collection of Object.values(userCollections)) {
-    await collection.preload();
+  for (const [collectionId, collection] of Object.entries(userCollections)) {
+    if (config.collections[collectionId]!.loading !== "onDemand") await collection.preload();
   }
 
-  const recovery = await recoverOutbox({
-    journal,
-    outbox,
-    targets: replayTargets,
-    rowversions,
-  });
-  seq.value = nextLocalSeq(outbox);
+  const recoverPreparedWrites = () =>
+    recoverOutbox({ journal, outbox, targets: replayTargets, rowversions, storedRows });
+  const recovery = await recoverPreparedWrites();
+  seq.value = Math.max(seq.value, nextLocalSeq(outbox));
   log.info("outbox recovery complete", recovery);
 
   log.info("preloaded collections", {
-    outboxCount: outbox.state.size,
-    inboxCount: inbox.state.size,
-    deadLetterCount: deadletter.state.size,
+    outboxCount: outbox.size,
+    inboxCount: inbox.size,
+    deadLetterCount: deadletter.size,
     userCollectionIds: Object.keys(userCollections),
     nextLocalSeq: seq.value,
     clientId: clientId.value,
-    pullCursor: readPullCursor(syncmeta, inbox),
+    pullCursor: readPullCursor(syncmeta),
   });
 
   // Outbox entries authored before a collection became local-only would
   // otherwise still be pushed.
-  for (const entry of await pendingLocalOnlyOutbox(outbox, [...localOnlyIds])) {
+  for (const entry of pendingLocalOnlyOutbox(outbox, [...localOnlyIds])) {
     await outbox.delete(entry.eventId).when("settled");
   }
 
@@ -399,6 +447,7 @@ export async function createEventSourcedDB<
     targets: replayTargets,
     localOnlyIds,
     rowversions,
+    storedRows,
     deadletter,
     unknownEventHandling,
     eventSchemaVersion,
@@ -412,7 +461,7 @@ export async function createEventSourcedDB<
   await replayInbox(inbox, replayContext);
   rebuildOutboxCounts();
 
-  emit("onReady", { clientId: clientId.value, pullCursor: readPullCursor(syncmeta, inbox) });
+  emit("onReady", { clientId: clientId.value, pullCursor: readPullCursor(syncmeta) });
 
   // Serializes callers within this context; the optional lock extends that
   // across tabs so only one of them syncs at a time.
@@ -426,7 +475,9 @@ export async function createEventSourcedDB<
     syncmeta,
     rowversions,
     transport,
+    backendGuard: createBackendGuard({ syncmeta, backendMismatch, emit, log, transport }),
     clientId,
+    seq,
     replayContext,
     replayTargets,
     syncedCollections,
@@ -443,6 +494,9 @@ export async function createEventSourcedDB<
     lockName,
     runExclusive,
     outboxGate,
+    storedRows,
+    recoverPreparedWrites,
+    loadEventQueues: eventQueues.load,
     getSyncEnabled: () => syncEnabled,
     getPushLimits: () => pushLimits,
     syncBatch: config.syncBatch,
@@ -485,6 +539,7 @@ export async function createEventSourcedDB<
     for (const subscription of subscriptions) {
       subscription.unsubscribe();
     }
+    eventQueues.dispose();
   }
 
   const database: EventSourcedDB<TDefs> = {
@@ -523,7 +578,7 @@ export async function createEventSourcedDB<
         cycle.withLock(
           () =>
             outboxGate.run(async () => {
-              await recoverOutbox({ journal, outbox, targets: replayTargets, rowversions });
+              await recoverPreparedWrites();
               return compactOutbox(
                 syncedCollections,
                 outbox,
@@ -531,7 +586,7 @@ export async function createEventSourcedDB<
                 {
                   squash(pending) {
                     const latest = pending[pending.length - 1]!;
-                    const anchor = anchorFoldedEvent(pending, outbox);
+                    const anchor = anchorFoldedEvent(pending, countEventsByTxId(outbox));
                     const now = Date.now();
                     return buildUnsyncedOutboxEntry({
                       identity: latest,
@@ -541,7 +596,6 @@ export async function createEventSourcedDB<
                         now,
                       }),
                       ids: {
-                        outbox,
                         seq,
                         eventId: generateEventId(),
                         txId: anchor.txId,
@@ -550,7 +604,7 @@ export async function createEventSourcedDB<
                       },
                     });
                   },
-                  deleteRow(lastSynced, current) {
+                  deleteRow(serverRow, current, baseVersion) {
                     return buildUnsyncedOutboxEntry({
                       identity: {
                         collectionId: current.collectionId,
@@ -560,12 +614,11 @@ export async function createEventSourcedDB<
                       },
                       body: {
                         type: "delete",
-                        payload: lastSynced.payload,
-                        previous: lastSynced.payload,
-                        baseVersion: lastSynced.eventId,
+                        payload: serverRow,
+                        previous: serverRow,
+                        baseVersion,
                       },
                       ids: {
-                        outbox,
                         seq,
                         eventId: generateEventId(),
                         txId: current.txId,
@@ -576,6 +629,8 @@ export async function createEventSourcedDB<
                   },
                 },
                 (eventId) => outboxGate.isReserved(eventId),
+                ({ collectionId, key, from, to }) =>
+                  restoreRowVersionIfHead(rowversions, collectionId, key, from, to, storedRows),
               );
             }),
           { compacted: 0, removed: 0, deferred: true },
