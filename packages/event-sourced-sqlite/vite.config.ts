@@ -7,7 +7,7 @@ export default defineConfig({
     exclude: ["**/node_modules/**", "**/dist/**"],
   },
   pack: {
-    entry: ["src/index.ts"],
+    entry: ["src/index.ts", "src/drizzle.ts", "src/tanstack.ts"],
     format: ["esm"],
     dts: true,
     clean: true,
@@ -16,7 +16,7 @@ export default defineConfig({
     tsconfig: "./tsconfig.json",
     exports: true,
     deps: {
-      neverBundle: ["@tanstack/db", "uuidv7"],
+      neverBundle: ["@tanstack/db", "drizzle-orm", "uuidv7"],
     },
   },
 });

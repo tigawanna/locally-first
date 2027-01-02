@@ -12,14 +12,19 @@ import { createMiddleware } from "@tanstack/react-start";
 import { evlogErrorHandler } from "evlog/nitro/v3";
 import appCss from "../styles.css?url";
 import paginationStyles from "@/components/pagination/pagination.css?url";
-import { lazy, Suspense } from "react";
+import { type ComponentType, lazy, Suspense } from "react";
 import { z } from "zod";
 
-const TanstackDevtools = lazy(() =>
-  import("@/lib/tanstack/devtools/devtools").then((module) => ({
-    default: module.TanstackDevtools,
-  })),
-);
+// The devtools call browser-only APIs while their modules load, which crashes the built server.
+// `import.meta.env.DEV` is false in a build, so the import is dropped from both bundles.
+let TanstackDevtools: ComponentType | null = null;
+if (import.meta.env.DEV) {
+  TanstackDevtools = lazy(() =>
+    import("@/lib/tanstack/devtools/devtools").then((module) => ({
+      default: module.TanstackDevtools,
+    })),
+  );
+}
 
 const globalSearch = z.object({
   globalPage: z.number().optional(),
@@ -72,9 +77,11 @@ function RootDocument({ children }: { children: React.ReactNode }) {
             <EventSourcedSyncRunner />
             <TooltipProvider>{children}</TooltipProvider>
             <Toaster richColors closeButton />
-            <Suspense fallback={null}>
-              <TanstackDevtools />
-            </Suspense>
+            {TanstackDevtools ? (
+              <Suspense fallback={null}>
+                <TanstackDevtools />
+              </Suspense>
+            ) : null}
           </QueryClientProvider>
         </ThemeProvider>
         <Scripts />

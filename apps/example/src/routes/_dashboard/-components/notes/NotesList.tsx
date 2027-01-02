@@ -39,14 +39,11 @@ export function NotesList() {
   const { q } = notesRouteApi.useSearch();
   const keyword = q?.trim() ?? "";
 
-  const { data: notes, isLoading } = useLiveQuery(
-    (query) => {
-      const base = query.from({ todo: db.collections.todos as unknown as Collection<Todo> });
-      if (!keyword) return base;
-      return base.where(({ todo }) => ilike(todo.title, `%${keyword}%`));
-    },
-    [keyword],
-  );
+  const { data: notes, isLoading } = useLiveQuery((query) => {
+    const base = query.from({ todo: db.collections.todos as unknown as Collection<Todo> });
+    if (!keyword) return base;
+    return base.where(({ todo }) => ilike(todo.title, `%${keyword}%`));
+  });
   if (isLoading) {
     return (
       <NotesListScaffold>

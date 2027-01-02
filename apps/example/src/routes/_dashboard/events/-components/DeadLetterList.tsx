@@ -50,14 +50,12 @@ export function DeadLetterList() {
     offset,
   } = normalizePaginationParams({ page }, { perPage: DEADLETTER_PAGE_SIZE });
 
-  const { data, isLoading } = useLiveQuery(
-    (query) =>
-      query
-        .from({ event: db.collections.deadletter as unknown as Collection<DeadLetterEntry> })
-        .orderBy(({ event }) => event.localSeq, "desc")
-        .limit(perPage + 1)
-        .offset(offset),
-    [currentPage, perPage, offset],
+  const { data, isLoading } = useLiveQuery((query) =>
+    query
+      .from({ event: db.collections.deadletter as unknown as Collection<DeadLetterEntry> })
+      .orderBy(({ event }) => event.localSeq, "desc")
+      .limit(perPage + 1)
+      .offset(offset),
   );
 
   const { items, pagination } = buildPaginatedResponseFromPeek({

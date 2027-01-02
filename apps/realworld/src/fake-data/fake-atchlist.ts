@@ -37,13 +37,13 @@ export const addFakeWatchlistFn = createServerFn()
     );
     if (existing[0]) return existing[0];
 
-    await fakeWatchlistCollection.insert(data).isPersisted.promise;
+    await fakeWatchlistCollection.insert(data).when("settled");
     return data;
   });
 
 export const removeFakeWatchlistFn = createServerFn()
   .inputValidator(z.object({ id: z.string() }))
   .handler(async ({ data }) => {
-    await fakeWatchlistCollection.delete(data.id).isPersisted.promise;
+    await fakeWatchlistCollection.delete(data.id).when("settled");
     return { id: data.id };
   });

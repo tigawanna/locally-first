@@ -27,8 +27,6 @@ export function InboxList() {
         .orderBy(({ event }) => event.globalSeq, "desc"),
     {
       pageSize: INBOX_PAGE_SIZE,
-      getNextPageParam: (lastPage, allPages) =>
-        lastPage.length === INBOX_PAGE_SIZE ? allPages.length : undefined,
     },
   );
 
@@ -64,7 +62,7 @@ export function InboxList() {
         emptyTitle="Inbox is empty"
         emptyDescription="Events received from the server will appear here once you sync."
         onDelete={async (eventId) => {
-          await db.collections.inbox.delete(eventId).isPersisted.promise;
+          await db.collections.inbox.delete(eventId).when("settled");
         }}
       />
 

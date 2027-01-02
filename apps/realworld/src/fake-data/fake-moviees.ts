@@ -23,19 +23,28 @@ export const fakeMovieSchema = z.object({
 
 export type FakeMovie = z.infer<typeof fakeMovieSchema>;
 
-const fakeMovieData = (pagedMovies as FakeMovie[][]).flat();
+// The seed pages repeat some movies, and TanStack DB rejects duplicate keys in `initialData`.
+// The last copy of each movie wins.
+const fakeMovieById = new Map(
+  (pagedMovies as FakeMovie[][]).flat().map((movie) => [movie.id, movie]),
+);
+const uniqueFakeMovies = [...fakeMovieById.values()];
 
 export const fakeMovieCollection = createCollection(
   localOnlyCollectionOptions({
     id: "fake-movies",
     getKey: (movie) => movie.id,
-    initialData: fakeMovieData,
+    initialData: uniqueFakeMovies,
   }),
 );
 
 export const getFakeMoviesFn = createServerFn().handler(async () => {
   return await queryOnce((q) => q.from({ movies: fakeMovieCollection }));
 });
+
+export const getFakeMovieByIdFn = createServerFn()
+  .inputValidator(z.object({ id: z.number() }))
+  .handler(async ({ data }) => fakeMovieById.get(data.id) ?? null);
 
 const MOVIE_SORT_KEYS = [
   "title",

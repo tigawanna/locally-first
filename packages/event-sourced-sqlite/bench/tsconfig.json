@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../../../apps/bench-web/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "event-sourced-sqlite": ["../src/index.ts"],
+      "event-sourced-sqlite/tanstack": ["../src/tanstack.ts"],
+      "event-sourced-collection": ["../../event-sourced-collection/src/index.ts"],
+      "event-sourced-collection/browser": ["../../event-sourced-collection/src/browser.ts"],
+      "event-sourced-collection/testing": ["../../event-sourced-collection/src/testing.ts"]
+    }
+  },
+  "include": [".", "../../../apps/bench-web/src/vite-env.d.ts"],
+  "exclude": ["browser/dist"]
+}

@@ -1,37 +1,46 @@
-import type { RowKey } from "./types";
-
-export class RowAlreadyExistsError extends Error {
+/** A declared table that events cannot be recorded for, for example one without a single key. */
+export class TableSetupError extends Error {
   constructor(
-    readonly collectionId: string,
-    readonly key: RowKey,
+    readonly table: string,
+    problem: string,
   ) {
-    super(`A row with key ${JSON.stringify(key)} already exists in "${collectionId}".`);
-    this.name = "RowAlreadyExistsError";
+    super(`Table "${table}": ${problem}`);
+    this.name = "TableSetupError";
   }
 }
 
-export class RowNotFoundError extends Error {
-  constructor(
-    readonly collectionId: string,
-    readonly key: RowKey,
-  ) {
-    super(`No row with key ${JSON.stringify(key)} in "${collectionId}".`);
-    this.name = "RowNotFoundError";
+/** The file was written by version 0.1, which stored rows as JSON in tables of its own. */
+export class OldDatabaseError extends Error {
+  constructor() {
+    super(
+      `This database was written by event-sourced-sqlite 0.1, which kept rows as JSON. ` +
+        `Copy the rows into your own tables first. The README shows how.`,
+    );
+    this.name = "OldDatabaseError";
   }
 }
 
-export class UnknownCollectionError extends Error {
-  constructor(readonly collectionId: string) {
-    super(`"${collectionId}" is not a declared collection.`);
-    this.name = "UnknownCollectionError";
+/** Another connection held the write lock for too long. */
+export class DatabaseBusyError extends Error {
+  constructor(cause: unknown) {
+    super("Another connection kept the database locked.", { cause });
+    this.name = "DatabaseBusyError";
   }
 }
 
-/** A row that would not survive being stored as JSON, for example one holding a `Date`. */
-export class RowNotJsonError extends Error {
-  constructor(readonly path: string) {
-    super(`Rows are stored as JSON, and the value at ${path} would be changed or lost.`);
-    this.name = "RowNotJsonError";
+/** Another sync of this file is still running, for example in a background task. */
+export class SyncBusyError extends Error {
+  constructor() {
+    super("Another sync of this database is still running.");
+    this.name = "SyncBusyError";
+  }
+}
+
+/** This sync stood still for so long that another one took over. Nothing more was stored. */
+export class SyncLockLostError extends Error {
+  constructor() {
+    super("Another sync of this database took over.");
+    this.name = "SyncLockLostError";
   }
 }
 

@@ -1,0 +1,21 @@
+{
+  "extends": "@repo/typescript-config/base.json",
+  "include": ["src", "scripts", "vite.config.ts"],
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "types": ["vite/client", "node"],
+    "paths": {
+      "event-sourced-collection": ["../../packages/event-sourced-collection/src/index.ts"],
+      "event-sourced-collection/browser": [
+        "../../packages/event-sourced-collection/src/browser.ts"
+      ],
+      "event-sourced-collection/testing": ["../../packages/event-sourced-collection/src/testing.ts"]
+    }
+  }
+}

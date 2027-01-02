@@ -41,28 +41,26 @@ export function ListMovies() {
     defaultSortOrder: "desc",
   });
 
-  const { data, isLoading } = useLiveQuery(
-    (qb) =>
-      qb
-        .from({ movies: queryDrivenMoviesCollection })
-        .leftJoin({ watchlist: queryDrivenWatchlistCollection }, ({ movies, watchlist }) =>
-          eq(movies.id, watchlist.movieId),
-        )
-        .where(({ movies }) => and(eq(movies.page, page), eq(movies.q, q)))
-        .orderBy(({ movies }) => movies[sortBy], sortDirection)
-        .select(({ movies, watchlist }) => ({
-          id: movies.id,
-          title: movies.title,
-          overview: movies.overview,
-          poster_path: movies.poster_path,
-          vote_average: movies.vote_average,
-          release_date: movies.release_date,
-          page: movies.page,
-          q: movies.q,
-          watchlistId: watchlist.id,
-          onWatchlist: not(isUndefined(watchlist)),
-        })),
-    [page, q, sortBy, sortDirection],
+  const { data, isLoading } = useLiveQuery((qb) =>
+    qb
+      .from({ movies: queryDrivenMoviesCollection })
+      .leftJoin({ watchlist: queryDrivenWatchlistCollection }, ({ movies, watchlist }) =>
+        eq(movies.id, watchlist.movieId),
+      )
+      .where(({ movies }) => and(eq(movies.page, page), eq(movies.q, q)))
+      .orderBy(({ movies }) => movies[sortBy], sortDirection)
+      .select(({ movies, watchlist }) => ({
+        id: movies.id,
+        title: movies.title,
+        overview: movies.overview,
+        poster_path: movies.poster_path,
+        vote_average: movies.vote_average,
+        release_date: movies.release_date,
+        page: movies.page,
+        q: movies.q,
+        watchlistId: watchlist.id,
+        onWatchlist: not(isUndefined(watchlist)),
+      })),
   );
   const { meta } = useTSDBQueryMeta(PAGINATED_MOVIES_COLLECTION_QUERY_KEY, {
     page,

@@ -6,13 +6,11 @@ import { moviesCollection } from "./collection";
 import { MoviesTable } from "./MoviesTable";
 
 export function ListMoviesInfinite() {
-  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage, _state } = useLiveInfiniteQuery(
+  const { isLoading, fetchNextPage, pages, pageParams, hasNextPage } = useLiveInfiniteQuery(
     (q) => q.from({ movies: moviesCollection }).orderBy(({ movies }) => movies.rating, "desc"),
     {
       initialPageParam: 0,
       pageSize: 200,
-      getNextPageParam: (lastPage, allPages) =>
-        lastPage.length === 200 ? allPages.length : undefined,
     },
   );
 

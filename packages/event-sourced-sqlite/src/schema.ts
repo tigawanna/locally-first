@@ -1,50 +1,59 @@
-import type { SqlExecutor } from "./driver";
-import type { CollectionDefinition, IndexDefinition } from "./types";
+import { type EventLogDatabase, run, type SqlExecutor, type Steps } from "./database";
+import { OldDatabaseError } from "./errors";
+import { nowInMilliseconds, quoteIdentifier, quoteText } from "./sql-text";
+import { rowAsJsonSql, type SyncedTable } from "./tables";
 
 /**
- * - `es_rows_<collection>`: one row per key. `data` is the JSON row, or NULL
- *   once deleted. `version` is the event that wrote it, `global_seq` the newest
- *   server event the row already contains. A local write keeps it.
- * - `es_outbox`: every local event. `is_synced = 0` until the server confirms.
- *   `maybe_sent = 1` when the server may have it although no answer arrived.
+ * The app owns its tables. The event log only adds triggers to them and keeps
+ * its own state here:
+ *
+ * - `es_outbox`: every local change, in order. `event_id` is `NULL` until the
+ *   event is about to be sent. `is_synced = 1` once the server confirmed it.
+ * - `es_rowversions`: the newest server event each row already contains.
  * - `es_inbox`: pulled events that cannot be applied yet. Normally empty.
  * - `es_deadletter`: events that will not make progress by themselves.
- * - `es_syncmeta`: one row with identity, cursor and the local sequence.
- *
- * `local_seq` is the outbox primary key and comes from a stored counter, so it
- * cannot go backwards after pruning or a clock change.
+ * - `es_syncmeta`: one row with identity, cursor, and which sync is running.
+ * - `es_applying`: the rows the engine is writing right now. The triggers skip
+ *   them. Only filled inside a transaction, so no other connection sees it.
+ * - `es_transaction`: the id shared by the events of `events.transaction()`.
  */
 const engineTables = [
   `CREATE TABLE IF NOT EXISTS es_outbox (
-    local_seq INTEGER PRIMARY KEY,
-    event_id TEXT NOT NULL UNIQUE,
+    local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT,
     collection_id TEXT NOT NULL,
     type TEXT NOT NULL,
     key NOT NULL,
     payload TEXT NOT NULL,
     previous TEXT,
-    tx_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
+    tx_id TEXT,
     schema_version INTEGER NOT NULL,
     base_version TEXT,
     timestamp INTEGER NOT NULL,
     global_seq INTEGER,
     is_synced INTEGER NOT NULL DEFAULT 0,
-    maybe_sent INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER,
     last_error TEXT,
     compacted_at INTEGER
   )`,
-  `CREATE INDEX IF NOT EXISTS es_outbox_pending ON es_outbox(local_seq) WHERE is_synced = 0`,
-  `CREATE INDEX IF NOT EXISTS es_outbox_pending_row
-    ON es_outbox(collection_id, key, local_seq) WHERE is_synced = 0`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS es_outbox_event ON es_outbox(event_id)
+    WHERE event_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS es_outbox_pending ON es_outbox(collection_id, key, local_seq)
+    WHERE is_synced = 0`,
+  `CREATE TABLE IF NOT EXISTS es_rowversions (
+    collection_id TEXT NOT NULL,
+    key NOT NULL,
+    version TEXT NOT NULL,
+    global_seq INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, key)
+  ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS es_inbox (
     global_seq INTEGER PRIMARY KEY,
-    event_id TEXT NOT NULL,
     collection_id TEXT NOT NULL,
     key NOT NULL,
     reason TEXT NOT NULL,
+    message TEXT,
     event TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS es_inbox_row ON es_inbox(collection_id, key)`,
@@ -58,137 +67,181 @@ const engineTables = [
     attempt_count INTEGER NOT NULL,
     event TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS es_applying (
+    collection_id TEXT NOT NULL,
+    key NOT NULL,
+    PRIMARY KEY (collection_id, key)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS es_transaction (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tx_id TEXT
+  )`,
+  `INSERT OR IGNORE INTO es_transaction(id) VALUES (1)`,
   `CREATE TABLE IF NOT EXISTS es_syncmeta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     client_id TEXT NOT NULL,
     backend_id TEXT,
     pull_cursor INTEGER NOT NULL DEFAULT 0,
-    next_local_seq INTEGER NOT NULL DEFAULT 1,
-    last_sync_at INTEGER
+    last_sync_at INTEGER,
+    needs_upload INTEGER NOT NULL DEFAULT 0,
+    lock_owner TEXT,
+    lock_until INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS es_schema (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    fingerprint TEXT NOT NULL,
+    migration_version TEXT
   )`,
 ];
 
-export function quoteIdentifier(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
-}
+/** Bump when an engine table changes shape. Version 1 stored rows as JSON. */
+const LAYOUT_VERSION = 2;
+const TRIGGER_PREFIX = "es_log_";
 
-export function rowTable(collectionId: string): string {
-  return quoteIdentifier(`es_rows_${collectionId}`);
-}
+export type LogFormat = { eventSchemaVersion: number; keepPrevious: boolean };
 
-/** The JSON path of a field, as a SQL string literal: `'$."externalIds"."catalog"'`. */
-export function jsonPathLiteral(path: ReadonlyArray<string>): string | null {
-  // SQLite has no escape for a quote inside a quoted path segment.
-  if (path.length === 0 || path.some((segment) => /["\\\0]/.test(segment))) return null;
-  // Plain names stay unquoted, so hand-written `'$.createdAt'` matches the index too.
-  const segments = path.map((segment) => {
-    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(segment)) return `.${segment}`;
-    return `."${segment}"`;
-  });
-  const jsonPath = `$${segments.join("")}`;
-  return `'${jsonPath.replaceAll("'", "''")}'`;
-}
+type Trigger = { name: string; sql: string };
 
-export function fieldExpression(path: ReadonlyArray<string>): string | null {
-  const literal = jsonPathLiteral(path);
-  return literal === null ? null : `json_extract(data, ${literal})`;
-}
+/** The triggers that turn every write to a table into an event, whoever makes it. */
+export function triggersFor(table: SyncedTable, format: LogFormat): Trigger[] {
+  const { collectionId, table: tableName, key, columns } = table;
+  const keyColumn = quoteIdentifier(key);
+  const on = quoteIdentifier(tableName);
 
-function indexFields(definition: IndexDefinition): ReadonlyArray<string> {
-  return typeof definition === "string" ? [definition] : definition;
-}
+  const isAppWrite = (source: "NEW" | "OLD") =>
+    `NOT EXISTS (SELECT 1 FROM es_applying WHERE collection_id = ${quoteText(collectionId)} ` +
+    `AND key = ${source}.${keyColumn})`;
 
-function indexStatement(collectionId: string, definition: IndexDefinition): [string, string] {
-  const fields = indexFields(definition);
-  const expressions = fields.map((field) => {
-    const expression = fieldExpression(field.split("."));
-    if (expression === null) throw new Error(`Cannot index the field ${JSON.stringify(field)}.`);
-    return expression;
-  });
-  const name = `es_rows_${collectionId}__${fields.join("__")}`;
-  const sql =
-    `CREATE INDEX IF NOT EXISTS ${quoteIdentifier(name)} ON ${rowTable(collectionId)}` +
-    `(${expressions.join(", ")}) WHERE data IS NOT NULL`;
-  return [name, sql];
-}
-
-/** Bump when a table or view above changes shape. */
-const LAYOUT_VERSION = 1;
-
-type Schema = { statements: string[]; indexNames: Set<string>; fingerprint: string };
-
-/** Everything these collections need. The fingerprint changes when the app does. */
-export function describeSchema(
-  collections: Readonly<Record<string, CollectionDefinition<any>>>,
-  eventSchemaVersion: number,
-): Schema {
-  const statements = [...engineTables];
-  const indexNames = new Set<string>();
-  const localOnlyIds: string[] = [];
-  for (const [collectionId, definition] of Object.entries(collections)) {
-    if (definition.localOnly) localOnlyIds.push(collectionId);
-    const table = rowTable(collectionId);
-    statements.push(
-      `CREATE TABLE IF NOT EXISTS ${table} (
-        key PRIMARY KEY NOT NULL,
-        data TEXT,
-        version TEXT,
-        global_seq INTEGER
-      )`,
-      // The table for hand-written SQL: live rows only, under the collection's own name.
-      `CREATE VIEW IF NOT EXISTS ${quoteIdentifier(collectionId)} AS
-        SELECT key, data FROM ${table} WHERE data IS NOT NULL`,
+  function logEvent(type: string, source: "NEW" | "OLD"): string {
+    const payload = rowAsJsonSql(table, source);
+    let previous = "NULL";
+    if (format.keepPrevious && type === "update") previous = rowAsJsonSql(table, "OLD");
+    else if (format.keepPrevious && type === "delete") previous = payload;
+    return (
+      `INSERT INTO es_outbox(collection_id, type, key, payload, previous, tx_id, schema_version, timestamp) ` +
+      `VALUES (${quoteText(collectionId)}, '${type}', ${source}.${keyColumn}, ${payload}, ${previous}, ` +
+      `(SELECT tx_id FROM es_transaction), ${format.eventSchemaVersion}, ${nowInMilliseconds});`
     );
-    for (const index of definition.indexes ?? []) {
-      const [name, sql] = indexStatement(collectionId, index);
-      indexNames.add(name);
-      statements.push(sql);
-    }
   }
-  const fingerprint = JSON.stringify([
-    LAYOUT_VERSION,
-    eventSchemaVersion,
-    localOnlyIds,
-    statements,
-  ]);
-  return { statements, indexNames, fingerprint };
+
+  function trigger(name: string, event: string, condition: string, body: string): Trigger {
+    const triggerName = `${TRIGGER_PREFIX}${tableName}_${name}`;
+    return {
+      name: triggerName,
+      sql:
+        `CREATE TRIGGER ${quoteIdentifier(triggerName)} AFTER ${event} ON ${on} ` +
+        `WHEN ${condition} BEGIN ${body} END`,
+    };
+  }
+
+  const isSameKey = `OLD.${keyColumn} IS NEW.${keyColumn}`;
+  const isChanged = columns
+    .map(({ name }) => `OLD.${quoteIdentifier(name)} IS NOT NEW.${quoteIdentifier(name)}`)
+    .join(" OR ");
+  return [
+    trigger("insert", "INSERT", isAppWrite("NEW"), logEvent("insert", "NEW")),
+    trigger(
+      "update",
+      "UPDATE",
+      `${isSameKey} AND (${isChanged}) AND ${isAppWrite("NEW")}`,
+      logEvent("update", "NEW"),
+    ),
+    // A row under another key is another row.
+    trigger(
+      "rekey",
+      "UPDATE",
+      `NOT (${isSameKey}) AND ${isAppWrite("NEW")}`,
+      `${logEvent("delete", "OLD")} ${logEvent("insert", "NEW")}`,
+    ),
+    trigger("delete", "DELETE", isAppWrite("OLD"), logEvent("delete", "OLD")),
+  ];
 }
 
-export async function isSchemaCurrent(executor: SqlExecutor, schema: Schema): Promise<boolean> {
+export type StoredSchema = { fingerprint: string; migration_version: string | null };
+
+/** `null` for a file the event log has never opened. */
+export async function readStoredSchema(database: SqlExecutor): Promise<StoredSchema | null> {
+  const [table] = await database.execute(
+    `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'es_schema'`,
+  );
+  if (!table) return null;
+  const [stored] = await database.execute<StoredSchema>(`SELECT * FROM es_schema WHERE id = 1`);
+  if (!stored) return null;
+  const layoutVersion = (JSON.parse(stored.fingerprint) as [number])[0];
+  if (layoutVersion !== LAYOUT_VERSION) throw new OldDatabaseError();
+  return stored;
+}
+
+async function readTriggers(database: SqlExecutor): Promise<Trigger[]> {
+  return database.execute<Trigger>(
+    `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, ?) = ?`,
+    [TRIGGER_PREFIX.length, TRIGGER_PREFIX],
+  );
+}
+
+function* dropTriggers(triggers: ReadonlyArray<Trigger>): Steps<void> {
+  for (const { name } of triggers) yield* run(`DROP TRIGGER ${quoteIdentifier(name)}`);
+}
+
+/** Runs migrations while the triggers are gone. `planSchema` puts them back. */
+export async function runWithoutTriggers(
+  database: EventLogDatabase,
+  migrate: () => unknown,
+): Promise<void> {
+  const triggers = await readTriggers(database);
+  if (triggers.length > 0) await database.transaction(() => dropTriggers(triggers));
   try {
-    const [stored] = await executor.execute<{ fingerprint: string }>(
-      `SELECT fingerprint FROM es_schema WHERE id = 1`,
-    );
-    return stored?.fingerprint === schema.fingerprint;
+    await migrate();
   } catch (error) {
-    // The first open of a new file.
-    if (error instanceof Error && error.message.includes("no such table")) return false;
+    // The app may carry on with its old tables, and its edits must not get lost.
+    for (const { sql } of triggers) {
+      await database
+        .transaction(() => run(sql))
+        .catch(() => {
+          // The migration got far enough to change this table.
+        });
+    }
     throw error;
   }
 }
 
-/** Creates what is missing and drops indexes that are no longer declared. */
-export async function createSchema(
-  tx: SqlExecutor,
-  collections: Readonly<Record<string, CollectionDefinition<any>>>,
-  schema: Schema,
-): Promise<void> {
-  await tx.execute(
-    `CREATE TABLE IF NOT EXISTS es_schema (id INTEGER PRIMARY KEY CHECK (id = 1), fingerprint TEXT)`,
-  );
-  for (const statement of schema.statements) await tx.execute(statement);
-  const existing = await tx.execute<{ name: string }>(
-    `SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'es\\_rows\\_%\\_\\_%' ESCAPE '\\'`,
-  );
-  for (const { name } of existing) {
-    const isOurs = Object.keys(collections).some((id) => name.startsWith(`es_rows_${id}__`));
-    if (isOurs && !schema.indexNames.has(name)) {
-      await tx.execute(`DROP INDEX ${quoteIdentifier(name)}`);
-    }
-  }
-  await tx.execute(
-    `INSERT INTO es_schema(id, fingerprint) VALUES (1, ?)
-     ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint`,
-    [schema.fingerprint],
-  );
+export type SchemaPlan = {
+  /** Nothing to write: tables and triggers are as this version of the app wants them. */
+  isCurrent: boolean;
+  install: (clientId: string, migrationVersion: string | null) => Steps<void>;
+};
+
+export async function planSchema(
+  database: SqlExecutor,
+  tables: ReadonlyArray<SyncedTable>,
+  format: LogFormat,
+  stored: StoredSchema | null,
+): Promise<SchemaPlan> {
+  const triggers = tables.flatMap((table) => triggersFor(table, format));
+  const fingerprint = JSON.stringify([
+    LAYOUT_VERSION,
+    format.eventSchemaVersion,
+    triggers.map((trigger) => trigger.sql),
+  ]);
+  const installed = await readTriggers(database);
+  // A migration that rebuilds a table removes its triggers without a word.
+  const installedSql = new Set(installed.map((trigger) => trigger.sql));
+  const areTriggersCurrent =
+    installed.length === triggers.length && triggers.every(({ sql }) => installedSql.has(sql));
+
+  return {
+    isCurrent: stored?.fingerprint === fingerprint && areTriggersCurrent,
+    *install(clientId, migrationVersion) {
+      for (const statement of engineTables) yield* run(statement);
+      yield* run(`INSERT OR IGNORE INTO es_syncmeta(id, client_id) VALUES (1, ?)`, [clientId]);
+      yield* dropTriggers(installed);
+      for (const trigger of triggers) yield* run(trigger.sql);
+      yield* run(
+        `INSERT INTO es_schema(id, fingerprint, migration_version) VALUES (1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint,
+           migration_version = excluded.migration_version`,
+        [fingerprint, migrationVersion],
+      );
+    },
+  };
 }

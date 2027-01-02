@@ -29,14 +29,12 @@ export function OutboxList() {
     offset,
   } = normalizePaginationParams({ page }, { perPage: OUTBOX_PAGE_SIZE });
 
-  const { data, isLoading } = useLiveQuery(
-    (query) =>
-      query
-        .from({ event: db.collections.outbox as unknown as Collection<OutboxEntry> })
-        .orderBy(({ event }) => event.localSeq, "desc")
-        .limit(perPage + 1)
-        .offset(offset),
-    [currentPage, perPage, offset],
+  const { data, isLoading } = useLiveQuery((query) =>
+    query
+      .from({ event: db.collections.outbox as unknown as Collection<OutboxEntry> })
+      .orderBy(({ event }) => event.localSeq, "desc")
+      .limit(perPage + 1)
+      .offset(offset),
   );
 
   const { items, pagination } = buildPaginatedResponseFromPeek({
@@ -65,7 +63,7 @@ export function OutboxList() {
         emptyTitle="Outbox is empty"
         emptyDescription="Local mutations waiting to be pushed to the server will appear here."
         onDelete={async (eventId) => {
-          await db.collections.outbox.delete(eventId).isPersisted.promise;
+          await db.collections.outbox.delete(eventId).when("settled");
         }}
       />
 

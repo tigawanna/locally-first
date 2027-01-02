@@ -5,7 +5,7 @@ import {
   removeFakeWatchlistFn,
   type FakeWatchlistItem,
 } from "@/fake-data/fake-atchlist";
-import { getPaginatedFakeMoviesFn } from "@/fake-data/fake-moviees";
+import { getFakeMovieByIdFn, getPaginatedFakeMoviesFn } from "@/fake-data/fake-moviees";
 import { resolveSortOrder } from "@/lib/tanstack/db/pagination";
 import { getQueryClient } from "@/lib/tanstack/query/queryclient";
 import { parseWhereWithHandlers } from "@/lib/tanstack/db/query-context-parsers";
@@ -19,6 +19,7 @@ import {
 } from "@tanstack/browser-db-sqlite-persistence";
 
 export const PAGINATED_MOVIES_COLLECTION_QUERY_KEY = "query-driven-movies";
+export const MOVIE_DETAILS_COLLECTION_QUERY_KEY = "query-driven-movie-details";
 export const WATCHLIST_COLLECTION_QUERY_KEY = "query-driven-watchlist";
 
 const MOVIE_SORT_KEYS = [
@@ -63,6 +64,40 @@ export const queryDrivenMoviesCollection = createCollection(
       return response;
     },
     select: (data) => data.items,
+    queryClient: getQueryClient(),
+    getKey: (item) => item.id,
+    autoIndex: "eager",
+    defaultIndexType: BasicIndex,
+    syncMode: "on-demand",
+    staleTime: 1000 * 60 * 60,
+  }),
+);
+
+type MovieDetailsWhereClause = {
+  id?: { _eq: number };
+};
+
+/**
+ * Movies loaded one at a time by an `eq(movie.id, ...)` filter.
+ *
+ * Kept apart from `queryDrivenMoviesCollection` because its rows are stamped with the list `page`
+ * and `q` they came from. A movie loaded by id has neither, so it would replace the stamped row
+ * and drop out of the list page that shows it.
+ */
+export const queryDrivenMovieDetailsCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: [MOVIE_DETAILS_COLLECTION_QUERY_KEY],
+    queryFn: async (ctx) => {
+      const where = parseWhereWithHandlers<MovieDetailsWhereClause>(
+        ctx.meta?.loadSubsetOptions?.where,
+      );
+      const movieId = where?.id?._eq;
+      if (movieId === undefined) {
+        throw new Error("queryDrivenMovieDetailsCollection needs an eq filter on the movie id");
+      }
+      const movie = await getFakeMovieByIdFn({ data: { id: movieId } });
+      return movie ? [movie] : [];
+    },
     queryClient: getQueryClient(),
     getKey: (item) => item.id,
     autoIndex: "eager",
@@ -122,7 +157,8 @@ const watchlistQueryOptions = queryCollectionOptions({
   autoIndex: "eager",
   defaultIndexType: BasicIndex,
   staleTime: 1000 * 60 * 60,
-  onInsert: async ({ transaction }) => {
+  // Query collections do not refetch after a write; without it the optimistic row is rolled back.
+  onInsert: async ({ transaction, collection }) => {
     await Promise.all(
       transaction.mutations.map((mutation) =>
         addFakeWatchlistFn({
@@ -139,13 +175,15 @@ const watchlistQueryOptions = queryCollectionOptions({
         }),
       ),
     );
+    await collection.utils.refetch();
   },
-  onDelete: async ({ transaction }) => {
+  onDelete: async ({ transaction, collection }) => {
     await Promise.all(
       transaction.mutations.map((mutation) =>
         removeFakeWatchlistFn({ data: { id: String(mutation.key) } }),
       ),
     );
+    await collection.utils.refetch();
   },
 });
 
